@@ -193,3 +193,4 @@ module cfar_kernel_global_ce (
         end
         // [CHANGED-A] pipeline_ce=0이면 BRAM write/read, pointer, valid 모두 동결
     end
+endmodule
