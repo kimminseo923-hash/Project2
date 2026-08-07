@@ -1,0 +1,156 @@
+module cfar_dma_pingpong_global_ce #(
+    parameter integer DEPTH      = 256,
+    parameter integer ADDR_W     = 8,
+    parameter integer AXIS_WIDTH = 32
+)(
+    input  wire                      clk,
+    input  wire                      rst_n,
+
+    input  wire                      det_data_valid,
+    output wire                      det_data_ready,
+    input  wire [31:0]               det_data_data,
+    input  wire [8:0]                det_sample_cnt,
+
+    output reg  [31:0]               m_axis_tdata,
+    output reg                       m_axis_tvalid,
+    input  wire                      m_axis_tready,
+    output reg                       m_axis_tlast
+);
+
+    localparam BUF0 = 1'b0;
+    localparam BUF1 = 1'b1;
+    localparam [ADDR_W-1:0] LAST_ADDR = DEPTH - 1;
+
+    reg [AXIS_WIDTH-1:0] buf0 [0:DEPTH-1];
+    reg [AXIS_WIDTH-1:0] buf1 [0:DEPTH-1];
+
+    reg wr_buf_sel;
+    reg rd_buf_sel;
+    reg [ADDR_W-1:0] wr_addr;
+    reg [ADDR_W-1:0] rd_addr;
+
+    reg buf0_full;
+    reg buf1_full;
+    reg read_active;
+
+    wire wr_selected_full = (wr_buf_sel == BUF0) ? buf0_full : buf1_full;
+
+    // [CHANGED-A] 현재 write bank가 비어 있을 때만 ready.
+    // 한 line을 쓰는 중에는 bank를 바꾸지 않는다.
+    assign det_data_ready = !wr_selected_full;
+
+    wire write_fire = det_data_valid && det_data_ready;
+    wire read_fire  = m_axis_tvalid && m_axis_tready;
+
+    wire write_last = write_fire && (wr_addr == LAST_ADDR);
+    wire read_last  = read_fire  && (rd_addr == LAST_ADDR);
+
+    // full flag event를 명시적으로 분리하여 set/clear 충돌을 방지한다.
+    wire set_buf0_full = write_last && (wr_buf_sel == BUF0);
+    wire set_buf1_full = write_last && (wr_buf_sel == BUF1);
+    wire clr_buf0_full = read_last  && (rd_buf_sel == BUF0);
+    wire clr_buf1_full = read_last  && (rd_buf_sel == BUF1);
+
+    // idle일 때 우선 읽을 full bank 선택.
+    wire any_full = buf0_full || buf1_full;
+    wire selected_rd_full = (rd_buf_sel == BUF0) ? buf0_full : buf1_full;
+    wire start_rd_sel = selected_rd_full ? rd_buf_sel : (buf0_full ? BUF0 : BUF1);
+                        
+    //wire [ADDR_W-1:0] real_wr_addr = wr_addr + 6;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            wr_buf_sel   <= BUF0;
+            rd_buf_sel   <= BUF0;
+            wr_addr      <= {ADDR_W{1'b0}};
+            rd_addr      <= {ADDR_W{1'b0}};
+            read_active  <= 1'b0;
+            m_axis_tdata <= {AXIS_WIDTH{1'b0}};
+            m_axis_tvalid<= 1'b0;
+            m_axis_tlast <= 1'b0;
+        end else begin
+            // ------------------------------------------------------------
+            // Write side
+            // ------------------------------------------------------------
+            if (write_fire) begin
+                if (wr_buf_sel == BUF0)
+                    buf0[wr_addr] <= det_data_data;
+                else
+                    buf1[wr_addr] <= det_data_data;
+
+                if (wr_addr == LAST_ADDR) begin
+                    wr_addr    <= {ADDR_W{1'b0}};
+                    wr_buf_sel <= ~wr_buf_sel;
+                end else begin
+                    wr_addr <= wr_addr + {{(ADDR_W-1){1'b0}},1'b1};
+                end
+            end
+
+            // ------------------------------------------------------------
+            // Read side
+            // ------------------------------------------------------------
+            if (!read_active) begin
+                if (any_full) begin
+                    read_active   <= 1'b1;
+                    rd_buf_sel    <= start_rd_sel;
+                    rd_addr       <= {ADDR_W{1'b0}};
+                    m_axis_tvalid <= 1'b1;
+                    m_axis_tlast  <= (DEPTH == 1);
+
+                    if (start_rd_sel == BUF0)
+                        m_axis_tdata <= buf0[0];
+                    else
+                        m_axis_tdata <= buf1[0];
+                end else begin
+                    m_axis_tvalid <= 1'b0;
+                    m_axis_tlast  <= 1'b0;
+                end
+            end else if (read_fire) begin
+                if (rd_addr == LAST_ADDR) begin
+                    read_active   <= 1'b0;
+                    rd_addr       <= {ADDR_W{1'b0}};
+                    rd_buf_sel    <= ~rd_buf_sel;
+                    m_axis_tvalid <= 1'b0;
+                    m_axis_tlast  <= 1'b0;
+                end else begin
+                    rd_addr <= rd_addr + {{(ADDR_W-1){1'b0}},1'b1};
+
+                    if (rd_buf_sel == BUF0)
+                        m_axis_tdata <= buf0[rd_addr + 1'b1];
+                    else
+                        m_axis_tdata <= buf1[rd_addr + 1'b1];
+
+                    // 다음에 제시할 word가 마지막 word인지 표시
+                    m_axis_tlast <=
+                        ((rd_addr + 1'b1) == LAST_ADDR);
+                end
+            end
+            // [CHANGED-A] read_active && tvalid && !tready이면
+            // tdata/tvalid/tlast/rd_addr가 모두 그대로 유지된다.
+        end
+    end
+
+    // [CHANGED-A] full flags는 단일 always block에서만 갱신한다.
+    // 같은 bank set/clear 동시 발생 시 새 block 보존을 위해 set 우선이다.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            buf0_full <= 1'b0;
+            buf1_full <= 1'b0;
+        end else begin
+            case ({set_buf0_full, clr_buf0_full})
+                2'b10: buf0_full <= 1'b1;
+                2'b01: buf0_full <= 1'b0;
+                2'b11: buf0_full <= 1'b1;
+                default: ;
+            endcase
+
+            case ({set_buf1_full, clr_buf1_full})
+                2'b10: buf1_full <= 1'b1;
+                2'b01: buf1_full <= 1'b0;
+                2'b11: buf1_full <= 1'b1;
+                default: ;
+            endcase
+        end
+    end
+
+endmodule
