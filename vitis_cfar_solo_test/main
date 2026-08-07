@@ -1,0 +1,574 @@
+
+#include <stdio.h>
+#include <stdint.h>
+
+#include "xparameters.h"
+#include "netif/xadapter.h"
+#include "platform.h"
+#include "platform_config.h"
+#include "lwipopts.h"
+#include "xil_cache.h"
+#include "lwip/init.h"
+#include "lwip/inet.h"
+#include "lwip/priv/tcp_priv.h"
+#include "xil_printf.h"
+#include "xiltimer.h"
+
+/* =========================================================
+ * DMA0 ONLY
+ * ========================================================= */
+
+#define AXI_DMA_BASEADDR0         XPAR_AXI_DMA_0_BASEADDR
+
+#define MM2S_DMACR_OFFSET         0x00
+#define MM2S_DMASR_OFFSET         0x04
+#define MM2S_SA_OFFSET            0x18
+#define MM2S_LENGTH_OFFSET        0x28
+
+#define S2MM_DMACR_OFFSET         0x30
+#define S2MM_DMASR_OFFSET         0x34
+#define S2MM_DA_OFFSET            0x48
+#define S2MM_LENGTH_OFFSET        0x58
+
+volatile uint32_t * const pMM2S_DMACR0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + MM2S_DMACR_OFFSET);
+
+volatile uint32_t * const pMM2S_DMASR0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + MM2S_DMASR_OFFSET);
+
+volatile uint32_t * const pMM2S_SA0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + MM2S_SA_OFFSET);
+
+volatile uint32_t * const pMM2S_LENGTH0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + MM2S_LENGTH_OFFSET);
+
+volatile uint32_t * const pS2MM_DMACR0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + S2MM_DMACR_OFFSET);
+
+volatile uint32_t * const pS2MM_DMASR0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + S2MM_DMASR_OFFSET);
+
+volatile uint32_t * const pS2MM_DA0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + S2MM_DA_OFFSET);
+
+volatile uint32_t * const pS2MM_LENGTH0 =
+    (uint32_t *)(AXI_DMA_BASEADDR0 + S2MM_LENGTH_OFFSET);
+
+#define DMACR_RS_BIT              (1U << 0)
+#define DMACR_RESET_BIT           (1U << 2)
+#define DMACR_IOC_IRQ_EN_BIT      (1U << 12)
+#define DMACR_ERR_IRQ_EN_BIT      (1U << 14)
+
+#define DMASR_IOC_IRQ_BIT         (1U << 12)
+#define DMASR_ERR_IRQ_BIT         (1U << 14)
+
+/* =========================================================
+ * DDR / Image
+ * ========================================================= */
+
+#define IMAGE_BASE_ADDR           0x08000000U
+#define TX_BASE_ADDR              0x10000000U
+
+#define IMAGE_ROWS                128U
+#define IMAGE_COLS                256U
+#define MAX_IMAGES                200U
+
+#define IMAGE_PIXELS              (IMAGE_ROWS * IMAGE_COLS)
+#define IMAGE_BYTES               (IMAGE_PIXELS * sizeof(uint32_t))
+#define TOTAL_DMA_BYTES           (IMAGE_BYTES * MAX_IMAGES)
+
+/*
+ * DMA1이 하던 방식 그대로:
+ *
+ * 한 번에 256 x 32-bit sample
+ * = 256 x 4 bytes
+ * = 1024 bytes
+ *
+ * 1 image = 128 lines
+ * 1 line  = 256 x uint32_t
+ */
+#define DMA_CHUNK_SAMPLES         256U
+#define DMA_CHUNK_BYTES           (DMA_CHUNK_SAMPLES * sizeof(uint32_t))
+
+#define DMA_MM2S_CHUNK0           DMA_CHUNK_BYTES
+#define DMA_S2MM_CHUNK0           DMA_CHUNK_BYTES
+
+#define DMA_TOTAL_CHUNKS          (TOTAL_DMA_BYTES / DMA_CHUNK_BYTES)
+#define DMA_CHUNKS_PER_IMAGE      (IMAGE_BYTES / DMA_CHUNK_BYTES)
+
+/*
+ * 1이면 모든 1024-byte chunk마다 UART 출력.
+ * 테스트가 끝나면 0으로 바꾸는 것을 권장.
+ *
+ * 전체 25 MiB 기준:
+ * MM2S 25,600줄 + S2MM 25,600줄 출력됨.
+ */
+#define DMA_DEBUG_EVERY_CHUNK     0
+
+/* =========================================================
+ * DMA state
+ * ========================================================= */
+
+static uint32_t dma0_tx_offset = 0;
+static uint32_t dma0_rx_offset = 0;
+
+static volatile uint32_t TxDone0 = 0;
+static volatile uint32_t RxDone0 = 0;
+
+static uint8_t dma0_running = 0;
+
+/* =========================================================
+ * lwIP
+ * ========================================================= */
+
+extern volatile int TcpFastTmrFlag;
+extern volatile int TcpSlowTmrFlag;
+
+void platform_enable_interrupts(void);
+void start_application(void);
+extern void trigger_pc_tx(uint32_t total_tx_bytes);
+
+/*
+ * tcp_perf_server.c와 반드시 동일해야 한다.
+ */
+typedef enum {
+    WAIT_HEADER,
+    WAIT_PAYLOAD
+} rx_state_t;
+
+typedef struct {
+    uint8_t  buffer[4 + IMAGE_BYTES];
+    uint32_t idx;
+    uint32_t received;
+    rx_state_t state;
+
+    uint8_t  tx_active;
+    uint32_t tx_offset;
+    uint32_t tx_total_size;
+
+    volatile uint8_t dma_start_req;
+} session_t;
+
+extern volatile session_t *global_session;
+
+struct netif server_netif;
+
+/* =========================================================
+ * Network IP
+ * ========================================================= */
+
+static void assign_default_ip(
+    ip_addr_t *ip,
+    ip_addr_t *mask,
+    ip_addr_t *gw)
+{
+    inet_aton("192.168.1.10", ip);
+    inet_aton("255.255.255.0", mask);
+    inet_aton("192.168.1.1", gw);
+}
+
+/* =========================================================
+ * DMA0 reset/init
+ * ========================================================= */
+
+static void dma0_reset_init(void)
+{
+    *pS2MM_DMACR0 = DMACR_RESET_BIT;
+    *pMM2S_DMACR0 = DMACR_RESET_BIT;
+
+    while ((*pS2MM_DMACR0 & DMACR_RESET_BIT) != 0U) {
+    }
+
+    while ((*pMM2S_DMACR0 & DMACR_RESET_BIT) != 0U) {
+    }
+
+    *pS2MM_DMACR0 =
+        DMACR_RS_BIT |
+        DMACR_IOC_IRQ_EN_BIT |
+        DMACR_ERR_IRQ_EN_BIT;
+
+    *pMM2S_DMACR0 =
+        DMACR_RS_BIT |
+        DMACR_IOC_IRQ_EN_BIT |
+        DMACR_ERR_IRQ_EN_BIT;
+
+    xil_printf("DMA0 reset/init complete\r\n");
+    xil_printf("DMA0 BASE = 0x%08x\r\n",
+               (unsigned int)AXI_DMA_BASEADDR0);
+    xil_printf("DMA chunk = %u samples = %u bytes\r\n",
+               (unsigned int)DMA_CHUNK_SAMPLES,
+               (unsigned int)DMA_CHUNK_BYTES);
+    xil_printf("DMA total chunks = %u\r\n",
+               (unsigned int)DMA_TOTAL_CHUNKS);
+}
+
+/* =========================================================
+ * DMA debug
+ * ========================================================= */
+
+static void print_mm2s_chunk_done(
+    uint32_t chunk_no,
+    UINTPTR addr,
+    uint32_t status)
+{
+#if DMA_DEBUG_EVERY_CHUNK
+    xil_printf(
+        "[MM2S] %u/%u addr=0x%08x len=%u status=0x%08x\r\n",
+        (unsigned int)chunk_no,
+        (unsigned int)DMA_TOTAL_CHUNKS,
+        (unsigned int)addr,
+        (unsigned int)DMA_MM2S_CHUNK0,
+        (unsigned int)status
+    );
+#else
+    (void)chunk_no;
+    (void)addr;
+    (void)status;
+#endif
+}
+
+static void print_s2mm_chunk_done(
+    uint32_t chunk_no,
+    UINTPTR addr,
+    uint32_t status)
+{
+#if DMA_DEBUG_EVERY_CHUNK
+    xil_printf(
+        "[S2MM] %u/%u addr=0x%08x len=%u status=0x%08x\r\n",
+        (unsigned int)chunk_no,
+        (unsigned int)DMA_TOTAL_CHUNKS,
+        (unsigned int)addr,
+        (unsigned int)DMA_S2MM_CHUNK0,
+        (unsigned int)status
+    );
+#else
+    (void)chunk_no;
+    (void)addr;
+    (void)status;
+#endif
+}
+
+/* =========================================================
+ * main
+ * ========================================================= */
+
+int main(void)
+{
+    XTime tStart;
+    XTime tEnd;
+
+    struct netif *netif = &server_netif;
+
+    unsigned char mac_ethernet_address[] = {
+        0x00, 0x0a, 0x35,
+        0x00, 0x01, 0x02
+    };
+
+    init_platform();
+    lwip_init();
+
+    if (!xemac_add(
+            netif,
+            NULL,
+            NULL,
+            NULL,
+            mac_ethernet_address,
+            PLATFORM_EMAC_BASEADDR)) {
+        xil_printf("xemac_add failed\r\n");
+        return -1;
+    }
+
+    netif_set_default(netif);
+
+#ifndef SDT
+    platform_enable_interrupts();
+#endif
+
+    netif_set_up(netif);
+
+    assign_default_ip(
+        &(netif->ip_addr),
+        &(netif->netmask),
+        &(netif->gw)
+    );
+
+    dma0_reset_init();
+    start_application();
+
+    xil_printf("\r\n");
+    xil_printf("====================================\r\n");
+    xil_printf(" SYSTEM READY\r\n");
+    xil_printf(" INPUT  = 0x%08x\r\n", (unsigned int)IMAGE_BASE_ADDR);
+    xil_printf(" OUTPUT = 0x%08x\r\n", (unsigned int)TX_BASE_ADDR);
+    xil_printf(" TOTAL  = %u bytes\r\n", (unsigned int)TOTAL_DMA_BYTES);
+    xil_printf("====================================\r\n");
+
+    while (1) {
+        /* -------------------------------------------------
+         * lwIP
+         * ------------------------------------------------- */
+        if (TcpFastTmrFlag) {
+            tcp_fasttmr();
+            TcpFastTmrFlag = 0;
+        }
+
+        if (TcpSlowTmrFlag) {
+            tcp_slowtmr();
+            TcpSlowTmrFlag = 0;
+        }
+
+        xemacif_input(netif);
+
+        /* -------------------------------------------------
+         * 1. Ethernet RX 200장 완료 -> DMA0 시작
+         * ------------------------------------------------- */
+        if (global_session->dma_start_req &&
+            !dma0_running &&
+            !global_session->tx_active) {
+
+            global_session->dma_start_req = 0;
+
+            dma0_tx_offset = 0;
+            dma0_rx_offset = 0;
+
+            TxDone0 = 0;
+            RxDone0 = 0;
+
+            dma0_running = 1;
+
+            XTime_GetTime(&tStart);
+
+            xil_printf("\r\n");
+            xil_printf("====================================\r\n");
+            xil_printf(" DMA0 START\r\n");
+            xil_printf(" MM2S : 0x%08x -> PL\r\n",
+                       (unsigned int)IMAGE_BASE_ADDR);
+            xil_printf(" S2MM : PL -> 0x%08x\r\n",
+                       (unsigned int)TX_BASE_ADDR);
+            xil_printf(" CHUNK: %u samples / %u bytes\r\n",
+                       (unsigned int)DMA_CHUNK_SAMPLES,
+                       (unsigned int)DMA_CHUNK_BYTES);
+            xil_printf(" COUNT: %u chunks\r\n",
+                       (unsigned int)DMA_TOTAL_CHUNKS);
+            xil_printf("====================================\r\n");
+
+            /*
+             * DMA가 TX_BASE_ADDR에 새 데이터를 쓰기 전에
+             * 이전 CPU cache line 제거.
+             */
+            Xil_DCacheInvalidateRange(
+                (UINTPTR)TX_BASE_ADDR,
+                TOTAL_DMA_BYTES
+            );
+
+            /*
+             * 중요:
+             * 먼저 S2MM을 준비한다.
+             * PL 출력이 나왔을 때 바로 받을 수 있어야 한다.
+             */
+            *pS2MM_DA0 = TX_BASE_ADDR;
+            *pS2MM_LENGTH0 = DMA_S2MM_CHUNK0;
+
+            /*
+             * 그 다음 MM2S 시작.
+             * 256 x 32-bit = 1024 bytes씩 PL로 보낸다.
+             */
+            *pMM2S_SA0 = IMAGE_BASE_ADDR;
+            *pMM2S_LENGTH0 = DMA_MM2S_CHUNK0;
+        }
+
+        /* -------------------------------------------------
+         * 2. DMA0 동작
+         * ------------------------------------------------- */
+        if (dma0_running) {
+
+            uint32_t mm2s_status = *pMM2S_DMASR0;
+            uint32_t s2mm_status = *pS2MM_DMASR0;
+
+            /*
+             * DMA error debug
+             */
+            if ((mm2s_status & DMASR_ERR_IRQ_BIT) ||
+                (s2mm_status & DMASR_ERR_IRQ_BIT)) {
+
+                xil_printf("\r\n!!! DMA0 ERROR !!!\r\n");
+                xil_printf("MM2S DMASR = 0x%08x\r\n",
+                           (unsigned int)mm2s_status);
+                xil_printf("S2MM DMASR = 0x%08x\r\n",
+                           (unsigned int)s2mm_status);
+
+                /*
+                 * 에러에서는 자동 재시작하지 않고 정지.
+                 * UART 상태를 보고 원인 확인.
+                 */
+                dma0_running = 0;
+                continue;
+            }
+
+            /* ---------------------------------------------
+             * S2MM 완료
+             *
+             * PL -> TX_BASE_ADDR
+             *
+             * 한 번에 256 x 32-bit = 1024 bytes
+             * --------------------------------------------- */
+            if (!RxDone0 &&
+                ((s2mm_status & DMASR_IOC_IRQ_BIT) != 0U)) {
+
+                uint32_t chunk_no =
+                    (dma0_rx_offset / DMA_S2MM_CHUNK0) + 1U;
+
+                UINTPTR done_addr =
+                    (UINTPTR)TX_BASE_ADDR + dma0_rx_offset;
+
+                /*
+                 * IOC clear
+                 */
+                *pS2MM_DMASR0 = DMASR_IOC_IRQ_BIT;
+
+                print_s2mm_chunk_done(
+                    chunk_no,
+                    done_addr,
+                    s2mm_status
+                );
+
+                dma0_rx_offset += DMA_S2MM_CHUNK0;
+
+                if (dma0_rx_offset >= TOTAL_DMA_BYTES) {
+                    RxDone0 = 1;
+
+                    xil_printf(
+                        "DMA0 S2MM ALL DONE: %u bytes\r\n",
+                        (unsigned int)dma0_rx_offset
+                    );
+                } else {
+                    /*
+                     * 다음 256-word 결과 저장 위치.
+                     */
+                    *pS2MM_DA0 =
+                        TX_BASE_ADDR +
+                        dma0_rx_offset;
+
+                    *pS2MM_LENGTH0 =
+                        DMA_S2MM_CHUNK0;
+                }
+            }
+
+            /* ---------------------------------------------
+             * MM2S 완료
+             *
+             * IMAGE_BASE_ADDR -> PL
+             *
+             * 한 번에 256 x 32-bit = 1024 bytes
+             * --------------------------------------------- */
+            if (!TxDone0 &&
+                ((mm2s_status & DMASR_IOC_IRQ_BIT) != 0U)) {
+
+                uint32_t chunk_no =
+                    (dma0_tx_offset / DMA_MM2S_CHUNK0) + 1U;
+
+                UINTPTR done_addr =
+                    (UINTPTR)IMAGE_BASE_ADDR +
+                    dma0_tx_offset;
+
+                /*
+                 * IOC clear
+                 */
+                *pMM2S_DMASR0 = DMASR_IOC_IRQ_BIT;
+
+                print_mm2s_chunk_done(
+                    chunk_no,
+                    done_addr,
+                    mm2s_status
+                );
+
+                dma0_tx_offset += DMA_MM2S_CHUNK0;
+
+                if (dma0_tx_offset >= TOTAL_DMA_BYTES) {
+                    TxDone0 = 1;
+
+                    xil_printf(
+                        "DMA0 MM2S ALL DONE: %u bytes\r\n",
+                        (unsigned int)dma0_tx_offset
+                    );
+                } else {
+                    /*
+                     * 다음 256-word 입력 위치.
+                     */
+                    *pMM2S_SA0 =
+                        IMAGE_BASE_ADDR +
+                        dma0_tx_offset;
+
+                    *pMM2S_LENGTH0 =
+                        DMA_MM2S_CHUNK0;
+                }
+            }
+
+            /* ---------------------------------------------
+             * 3. DMA0 전체 완료
+             *
+             * DMA1 없음
+             * transpose 없음
+             *
+             * DMA0 S2MM 결과가 바로 최종 PC 송신 결과.
+             * --------------------------------------------- */
+            if (TxDone0 && RxDone0) {
+                XTime_GetTime(&tEnd);
+
+                dma0_running = 0;
+
+                uint64_t tick_diff =
+                    (uint64_t)(tEnd - tStart);
+
+                uint32_t elapsed_us =
+                    (uint32_t)(
+                        (tick_diff * 1000000ULL) /
+                        COUNTS_PER_SECOND
+                    );
+
+                uint32_t ms_int =
+                    elapsed_us / 1000U;
+
+                uint32_t ms_frac =
+                    elapsed_us % 1000U;
+
+                xil_printf("\r\n");
+                xil_printf("====================================\r\n");
+                xil_printf(" DMA0 COMPLETE\r\n");
+                xil_printf(" RESULT START = 0x%08x\r\n",
+                           (unsigned int)TX_BASE_ADDR);
+                xil_printf(" RESULT END   = 0x%08x\r\n",
+                           (unsigned int)(
+                               TX_BASE_ADDR +
+                               TOTAL_DMA_BYTES -
+                               1U
+                           ));
+                xil_printf(
+                    " TIME = %u us (%u.%03u ms)\r\n",
+                    (unsigned int)elapsed_us,
+                    (unsigned int)ms_int,
+                    (unsigned int)ms_frac
+                );
+                xil_printf("====================================\r\n");
+
+                /*
+                 * 핵심:
+                 * DMA0 S2MM이 다 쌓은 TX_BASE_ADDR에서
+                 * Ethernet이 바로 PC 송신을 시작한다.
+                 */
+                trigger_pc_tx(TOTAL_DMA_BYTES);
+
+                /*
+                 * 다음 batch용 DMA 상태만 초기화.
+                 */
+                dma0_tx_offset = 0;
+                dma0_rx_offset = 0;
+                TxDone0 = 0;
+                RxDone0 = 0;
+            }
+        }
+    }
+
+    cleanup_platform();
+    return 0;
+}
