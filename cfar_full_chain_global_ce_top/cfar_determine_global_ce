@@ -1,0 +1,281 @@
+module cfar_determine_global_ce #(
+    parameter integer ALPHA_NUM   = 15,
+    parameter integer TRAIN_CELLS = 76
+)(
+    input  wire        clk,
+    input  wire        rst_n,
+
+    input  wire        module_tvalid,
+    input  wire [8:0]  in_sample_cnt,
+    input  wire [7:0]  in_line_cnt,
+    
+    // 실제 데이터, 13clk 부터 들어온다 
+    input  wire [40:0] data_sum,
+    input  wire [40:0] data_guard,
+    input  wire [40:0] data_target,
+
+    // dma 핑퐁 버퍼로 향하는 선 
+    output reg  [31:0] data_data,
+    output reg         data_valid,
+    input  wire        data_ready,
+    output reg  [8:0]  out_sample_cnt,
+    output reg  [7:0]  out_line_cnt,
+
+
+    // Top에서 Power/Kernel/Sum의 공통 pipeline_ce로 사용한다.
+    // FLUSH 중에는 0이 되어 upstream을 완전히 동결한다.
+    output wire        upstream_pipeline_ce
+);
+
+    localparam ST_RUN   = 1'b0;
+    localparam ST_FLUSH = 1'b1;
+
+    reg       state;
+    reg [8:0] ext_cnt;
+    reg [3:0] flush_cnt;
+    reg [7:0] active_line_cnt;
+
+    reg [40:0] sum_sr    [0:12];
+    reg [40:0] guard_sr  [0:12];
+    reg [40:0] target_sr [0:12];
+
+    // 현재 line의 처음 12개 column. line 끝 뒤 wrap-around FLUSH에 사용한다.
+    reg [40:0] head_sum    [0:11];
+    reg [40:0] head_guard  [0:11];
+    reg [40:0] head_target [0:11];
+
+    reg [44:0] total_acc;
+    reg [44:0] guard_acc;
+
+    integer i;
+
+// 조합회로 zon
+
+    // 뒤의 핑퐁 버퍼가 준비 되었다면 일단 앞단은 ok 뒤가 준비 안되었더라도 내가 아직 더 보낼수 있다면 ok
+    wire output_slot_ready = !data_valid || data_ready;
+
+    // RUN 중 output slot이 진행 가능할 때만 앞의 ip들을 동작시킨다.
+    // FLUSH에서는 upstream data를 받으면 안 되므로 반드시 0이다.
+    assign upstream_pipeline_ce = (state == ST_RUN) && output_slot_ready;
+
+    // 실제 동작 가능을 나타낸다. (기본 상태) 
+    wire step_run = (state == ST_RUN) && upstream_pipeline_ce && module_tvalid;
+
+    // FLUSH는 upstream data와 무관하게 내부 저장 head data로 진행한다.
+    // FLUSH는 12clk동안 진행되며 별도의 cnt를 이용한다.
+    wire step_flush = (state == ST_FLUSH) && output_slot_ready;
+
+    // 뒤의 ip로 향하는 신호 
+    wire step_en = step_run || step_flush;
+
+    wire [40:0] step_sum = (state == ST_RUN) ? data_sum : head_sum[flush_cnt]; 
+    wire [40:0] step_guard = (state == ST_RUN) ? data_guard : head_guard[flush_cnt];
+    wire [40:0] step_target = (state == ST_RUN) ? data_target : head_target[flush_cnt];
+  
+  
+    reg        s1_valid;
+    reg [40:0] s1_target_cell;
+    reg [45:0] s1_train_sum;
+    reg [8:0]  s1_sample_cnt;
+    reg [7:0]  s1_line_cnt;
+    
+    // 판별로직 , 누적합 zon
+    // 핵심 - 전체 셀은 일정하게 누적합, 13clk부터 7 x 13 커널이기에 유효한 결과가 나온다
+    // 가드셀은 13clk가 될때 4~8번 0 1 2 3(4 5 6 7 8)9 10 11 12 이 유효하다 
+    // 이것을 clk가 4번째일때부터 누적합을 하고 9일때부터 차분을 하는 방식으로 버퍼를 만들었다.   
+    // 13clk 동안 전부 차는 3줄의 버퍼중 하나는 전부 하나는 중간만 하나는 단 한칸만 이용한다. 
+    // 이 방식은 들어오는 데이터만 조절하면 모드가 바뀌더라도 이전에 저장된 값을 순차적으로 사용하기에 갑작스러운 점프 없이 유연하게 슬라이딩이 가능하다. 
+    
+   
+    // 너무 길어서 그런데 어떻게 스테이지 나눌까 
+    
+    wire [44:0] total_add = {4'd0, step_sum};
+    wire [44:0] total_sub = (ext_cnt >= 9'd13) ? {4'd0, sum_sr[12]} : 45'd0;
+    wire [44:0] total_acc_next = total_acc + total_add - total_sub; // 두번째는 여기 거침 
+
+    wire [44:0] guard_add = (ext_cnt >= 9'd4) ? {4'd0, guard_sr[3]} : 45'd0;
+    wire [44:0] guard_sub = (ext_cnt >= 9'd9) ? {4'd0, guard_sr[8]} : 45'd0;
+    wire [44:0] guard_acc_next = guard_acc + guard_add - guard_sub;
+  
+    
+    // 여기까지 스테이지 1
+    
+    // 여기부터 스테이지 2
+    wire [86:0] lhs = {46'd0, s1_target_cell} * TRAIN_CELLS;
+    wire [86:0] rhs = {41'd0, s1_train_sum} * ALPHA_NUM;
+
+    
+    wire [8:0] cut_idx_raw = ext_cnt - 9'd6;
+    // ext_cnt는 최대 267이므로 256 이상이면 한 번 빼면 충분하다.
+    wire [8:0] cut_idx_wrap = (cut_idx_raw >= 9'd256) ? (cut_idx_raw - 9'd256) : cut_idx_raw;
+ 
+// 순차회로 zon
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            state            <= ST_RUN;
+            ext_cnt          <= 9'd0;
+            flush_cnt        <= 4'd0;
+            active_line_cnt  <= 8'd0;
+            total_acc        <= 45'd0;
+            guard_acc        <= 45'd0;
+            data_data        <= 1'b0;
+            data_valid       <= 1'b0;
+            out_sample_cnt   <= 9'd0;
+            out_line_cnt     <= 8'd0;
+            s1_valid       <= 1'b0;
+            s1_target_cell <= 41'd0;
+            s1_train_sum   <= 46'd0;
+            s1_sample_cnt  <= 9'd0;
+            s1_line_cnt    <= 8'd0;
+
+            for (i = 0; i < 13; i = i + 1) begin
+                sum_sr[i]    <= 41'd0;
+                guard_sr[i]  <= 41'd0;
+                target_sr[i] <= 41'd0;
+            end
+
+            for (i = 0; i < 12; i = i + 1) begin
+                head_sum[i]    <= 41'd0;
+                head_guard[i]  <= 41'd0;
+                head_target[i] <= 41'd0;
+            end
+        end 
+        else if (output_slot_ready) begin
+
+    //--------------------------------------------------
+    // Stage 2: 이전 s1 결과를 출력 레지스터로 이동
+    //--------------------------------------------------
+
+    data_valid <= s1_valid;
+
+    if (s1_valid) begin
+        if (lhs > rhs)
+            data_data <= s1_target_cell[31:0];
+        else
+            data_data <= 32'd0;
+
+        out_sample_cnt <= s1_sample_cnt;
+        out_line_cnt   <= s1_line_cnt;
+    end
+
+    //--------------------------------------------------
+    // 새로운 입력이 없으면 Stage 1에는 bubble 삽입
+    //--------------------------------------------------
+
+    s1_valid <= 1'b0;
+
+
+    //--------------------------------------------------
+    // Stage 1: 실제 step이 있을 때만 갱신
+    //--------------------------------------------------
+
+    if (step_en) begin
+        if ((state == ST_RUN) &&
+            (in_sample_cnt == 9'd0)) begin
+
+            active_line_cnt <= in_line_cnt;
+            ext_cnt         <= 9'd1;
+
+            total_acc <= {4'd0, data_sum};
+            guard_acc <= 45'd0;
+
+            // sample 0에서는 아직 유효 결과가 없음
+            s1_valid <= 1'b0;
+
+            for (i = 0; i < 13; i = i + 1) begin
+                sum_sr[i]    <= 41'd0;
+                guard_sr[i]  <= 41'd0;
+                target_sr[i] <= 41'd0;
+            end
+
+            sum_sr[0]    <= data_sum;
+            guard_sr[0]  <= data_guard;
+            target_sr[0] <= data_target;
+
+            head_sum[0]    <= data_sum;
+            head_guard[0]  <= data_guard;
+            head_target[0] <= data_target;
+        end
+
+        else begin
+            total_acc <= total_acc_next;
+            guard_acc <= guard_acc_next;
+
+            //--------------------------------------------------
+            // 같은 결과에 해당하는 값들을 함께 등록
+            //--------------------------------------------------
+
+            s1_valid <= (ext_cnt >= 9'd12);
+
+            s1_target_cell <= target_sr[5];
+
+            s1_train_sum <= {1'b0, total_acc_next} - {1'b0, guard_acc_next};
+
+            s1_sample_cnt <= cut_idx_wrap;
+            s1_line_cnt   <= active_line_cnt;
+
+            //--------------------------------------------------
+            // Shift register
+            //--------------------------------------------------
+
+            for (i = 12; i > 0; i = i - 1) begin
+                sum_sr[i]    <= sum_sr[i-1];
+                guard_sr[i]  <= guard_sr[i-1];
+                target_sr[i] <= target_sr[i-1];
+            end
+
+            sum_sr[0]    <= step_sum;
+            guard_sr[0]  <= step_guard;
+            target_sr[0] <= step_target;
+
+            //--------------------------------------------------
+            // Head 저장
+            //--------------------------------------------------
+
+            if ((state == ST_RUN) &&
+                (in_sample_cnt < 9'd12)) begin
+
+                head_sum[in_sample_cnt[3:0]]
+                    <= data_sum;
+
+                head_guard[in_sample_cnt[3:0]]
+                    <= data_guard;
+
+                head_target[in_sample_cnt[3:0]]
+                    <= data_target;
+            end
+
+            //--------------------------------------------------
+            // FSM과 카운터
+            //--------------------------------------------------
+
+            if (state == ST_RUN) begin
+                if (in_sample_cnt == 9'd255) begin
+                    state     <= ST_FLUSH;
+                    flush_cnt <= 4'd0;
+                    ext_cnt   <= ext_cnt + 9'd1;
+                end
+                else begin
+                    ext_cnt <= ext_cnt + 9'd1;
+                end
+            end
+            else begin
+                if (flush_cnt == 4'd11) begin
+                    state     <= ST_RUN;
+                    flush_cnt <= 4'd0;
+                    ext_cnt   <= 9'd0;
+
+                    total_acc <= 45'd0;
+                    guard_acc <= 45'd0;
+                end
+                else begin
+                    flush_cnt <= flush_cnt + 4'd1;
+                    ext_cnt   <= ext_cnt + 9'd1;
+                end
+            end
+        end
+    end
+end
+end
+
+endmodule
