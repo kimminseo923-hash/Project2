@@ -1,0 +1,1001 @@
+clc;
+clear;
+close all;
+
+% =================================================
+% 1. 레이더 데이터 및 통신 설정
+% =================================================
+
+% Pfa 시험용 데이터 설정
+N_samples       = 128;
+N_chirps_config = 256;
+N_chirps_fft    = 256;
+N_rx            = 1;
+N_frames        = 200;
+
+selected_rx = 1;
+
+if selected_rx < 1 || selected_rx > N_rx
+    error('selected_rx는 1~%d 범위여야 합니다.', N_rx);
+end
+
+% TCP 설정
+board_ip   = '192.168.1.10';
+board_port = 5001;
+
+IMAGE_ROWS = N_samples;
+IMAGE_COLS = N_chirps_fft;
+MAX_IMAGES = N_frames;
+
+% 한 HW 출력 프레임: 128 x 256 x uint32
+IMAGE_BYTES = IMAGE_ROWS * IMAGE_COLS * 4;
+
+% =================================================
+% 2. 레이더 물리 파라미터
+% =================================================
+
+Fs = 10e6;
+c  = 3e8;
+
+Slope_MHz_us = 120;
+Slope = Slope_MHz_us * 1e12;
+
+f_start = 77e9;
+lambda  = c / f_start;
+
+IdleTime    = 94e-6;
+RampEndTime = 32.6e-6;
+Tc = IdleTime + RampEndTime;
+
+USER_MAX_RANGE = Fs * c / (2 * Slope);
+range_resolution = Fs * c / (2 * Slope * N_samples);
+max_vel = lambda / (4 * Tc);
+doppler_bin_spacing = lambda / (2 * N_chirps_fft * Tc);
+
+fprintf('----------------------------------------\n');
+fprintf('ADC Samples             : %d\n', N_samples);
+fprintf('설정 Chirp Loop         : %d\n', N_chirps_config);
+fprintf('Doppler FFT             : %d\n', N_chirps_fft);
+fprintf('RX 개수                 : %d\n', N_rx);
+fprintf('선택 RX                 : RX%d\n', selected_rx);
+fprintf('프레임 수               : %d\n', N_frames);
+fprintf('Sample Rate             : %.1f MHz\n', Fs / 1e6);
+fprintf('Slope                   : %.1f MHz/us\n', Slope / 1e12);
+fprintf('Idle Time               : %.1f us\n', IdleTime * 1e6);
+fprintf('Ramp End Time           : %.1f us\n', RampEndTime * 1e6);
+fprintf('Tc                      : %.1f us\n', Tc * 1e6);
+fprintf('최대 비모호 거리        : %.3f m\n', USER_MAX_RANGE);
+fprintf('Range bin 간격          : %.4f m\n', range_resolution);
+fprintf('최대 비모호 속도        : %.3f m/s\n', max_vel);
+fprintf('Doppler bin 간격        : %.4f m/s\n', doppler_bin_spacing);
+fprintf('----------------------------------------\n');
+
+% =================================================
+% 3. Complex White Gaussian Noise 생성 - Pfa 시험용
+%    Communications Toolbox wgn() 사용
+% =================================================
+
+N_chirps_raw = 256;
+
+% I/Q 각각의 목표 표준편차
+NOISE_SIGMA = 16;
+
+% complex WGN 전체 power
+% complex 출력에서는 Real/Imag 각각 power/2
+NOISE_POWER_LINEAR = 2 * (NOISE_SIGMA^2);
+
+% 재현성을 위한 고정 seed
+WGN_SEED = 1;
+
+fprintf('\n===== WGN Pfa Test Input =====\n');
+fprintf('I/Q target sigma       : %.3f\n', NOISE_SIGMA);
+fprintf('Complex linear power   : %.3f\n', NOISE_POWER_LINEAR);
+fprintf('WGN seed               : %d\n', WGN_SEED);
+
+% wgn()은 2-D 행렬을 반환하므로 한 번에 생성 후 4-D로 reshape
+total_columns = N_chirps_raw * N_rx * N_frames;
+
+% impedance = 1 ohm
+% power unit = linear
+% output = complex
+noise_complex = wgn( ...
+    N_samples, ...
+    total_columns, ...
+    NOISE_POWER_LINEAR, ...
+    1, ...
+    WGN_SEED, ...
+    'linear', ...
+    'complex');
+
+% [Samples x Chirps x RX x Frames]
+noise_complex = reshape( ...
+    noise_complex, ...
+    N_samples, ...
+    N_chirps_raw, ...
+    N_rx, ...
+    N_frames);
+
+% ADC처럼 정수화
+noise_I = round(real(noise_complex));
+noise_Q = round(imag(noise_complex));
+
+% int16 범위 saturation
+noise_I = max(min(noise_I, 32767), -32768);
+noise_Q = max(min(noise_Q, 32767), -32768);
+
+noise_I_i16 = int16(noise_I);
+noise_Q_i16 = int16(noise_Q);
+
+clear noise_I noise_Q noise_complex;
+
+% SW/HW에 동일하게 사용할 최종 complex ADC 데이터
+data_cube = complex( ...
+    single(noise_I_i16), ...
+    single(noise_Q_i16));
+
+fprintf('복소 WGN 생성 완료\n');
+fprintf('data_cube 크기: [%d x %d x %d x %d]\n', ...
+    size(data_cube,1), ...
+    size(data_cube,2), ...
+    size(data_cube,3), ...
+    size(data_cube,4));
+
+fprintf('I 평균      = %.6f\n', mean(double(noise_I_i16(:))));
+fprintf('I 표준편차  = %.6f\n', std(double(noise_I_i16(:))));
+fprintf('Q 평균      = %.6f\n', mean(double(noise_Q_i16(:))));
+fprintf('Q 표준편차  = %.6f\n', std(double(noise_Q_i16(:))));
+fprintf('측정 Complex 평균 Power = %.6f\n', ...
+    mean(abs(double(data_cube(:))).^2));
+fprintf('==============================\n\n');
+
+clear noise_I_i16 noise_Q_i16;
+
+% =================================================
+% 4. TCP 연결
+% =================================================
+
+if exist('tcp_obj', 'var')
+    clear tcp_obj;
+end
+
+disp('Zybo 보드에 TCP 연결을 시도합니다...');
+
+tcp_obj = tcpclient( ...
+    board_ip, ...
+    board_port, ...
+    'Timeout', 3000);
+
+disp('TCP 연결 성공!');
+
+% =================================================
+% 5. Gaussian ADC 프레임 송신
+% =================================================
+%
+% uint32[31:16] = Imag int16
+% uint32[15:0]  = Real int16
+%
+
+disp('ADC 데이터 전송을 시작합니다...');
+
+tx_images = zeros( ...
+    IMAGE_ROWS, ...
+    IMAGE_COLS, ...
+    MAX_IMAGES, ...
+    'uint32');
+
+for img_idx = 0:(MAX_IMAGES - 1)
+
+    tx_frame_complex = ...
+        data_cube(:, :, selected_rx, img_idx + 1);
+
+    % HW 입력은 항상 128 x 256
+    if N_chirps_raw == 255
+        padded_frame = zeros( ...
+            N_samples, ...
+            N_chirps_fft, ...
+            'like', ...
+            tx_frame_complex);
+
+        padded_frame(:, 1:N_chirps_raw) = tx_frame_complex;
+        tx_frame_complex = padded_frame;
+    end
+
+    tx_real_i16 = int16(real(tx_frame_complex));
+    tx_imag_i16 = int16(imag(tx_frame_complex));
+
+    % int16 bit pattern을 그대로 uint16으로 재해석
+    tx_real_u16 = typecast(tx_real_i16(:), 'uint16');
+    tx_imag_u16 = typecast(tx_imag_i16(:), 'uint16');
+
+    packed_32bit = bitor( ...
+        bitshift(uint32(tx_imag_u16), 16), ...
+        uint32(tx_real_u16));
+
+    packed_image = reshape( ...
+        packed_32bit, ...
+        IMAGE_ROWS, ...
+        IMAGE_COLS);
+
+    tx_images(:, :, img_idx + 1) = packed_image;
+
+    image_bytes = typecast(packed_image(:), 'uint8');
+    index_bytes = typecast(uint32(img_idx), 'uint8');
+
+    write(tcp_obj, index_bytes(:));
+    write(tcp_obj, image_bytes(:));
+
+    pause(0.01);
+
+    if mod(img_idx + 1, 10) == 0
+        fprintf('송신 진행률: %d / %d\n', ...
+            img_idx + 1, MAX_IMAGES);
+    end
+end
+
+disp('송신 완료! 보드의 결과 수신 대기 중...');
+
+% =================================================
+% 6. HW 처리 결과 수신
+% =================================================
+
+TOTAL_RX_BYTES = IMAGE_BYTES * MAX_IMAGES;
+
+fprintf('보드로부터 %d장 데이터 수신 중...\n', ...
+    MAX_IMAGES);
+
+rx_data = zeros( ...
+    TOTAL_RX_BYTES, ...
+    1, ...
+    'uint8');
+
+for img_idx = 1:MAX_IMAGES
+
+    try
+        frame_data = read( ...
+            tcp_obj, ...
+            IMAGE_BYTES, ...
+            "uint8");
+
+        if numel(frame_data) ~= IMAGE_BYTES
+            error( ...
+                '프레임 %d 수신 크기 오류: %d / %d bytes', ...
+                img_idx, ...
+                numel(frame_data), ...
+                IMAGE_BYTES);
+        end
+
+        start_idx = ...
+            (img_idx - 1) * IMAGE_BYTES + 1;
+
+        end_idx = ...
+            img_idx * IMAGE_BYTES;
+
+        rx_data(start_idx:end_idx) = frame_data(:);
+
+        if mod(img_idx, 10) == 0
+            fprintf('수신 진행률: %d / %d 장\n', ...
+                img_idx, MAX_IMAGES);
+        end
+
+    catch ME
+        fprintf( ...
+            '\n에러 발생! 수신 멈춤 (현재 %d번째 프레임 수신 중)\n', ...
+            img_idx);
+        rethrow(ME);
+    end
+end
+
+disp('데이터 수신 완료!');
+
+% Byte -> uint32 프레임
+rx_images_flat = typecast(rx_data, 'uint32');
+
+% HW 데이터 배열 변환
+temp_rx = reshape( ...
+    rx_images_flat, ...
+    [IMAGE_COLS, IMAGE_ROWS, MAX_IMAGES]);
+
+rx_images = permute(temp_rx, [2 1 3]);
+
+clear temp_rx rx_images_flat rx_data frame_data;
+
+% =================================================
+% 7. 송수신 데이터 확인
+% =================================================
+
+disp('=== 데이터 송수신 확인 ===');
+
+check_frames = unique([ ...
+    1, ...
+    min(10, MAX_IMAGES), ...
+    min(99, MAX_IMAGES)]);
+
+for i = 1:numel(check_frames)
+
+    frame_number = check_frames(i);
+
+    tx_val = tx_images(1, 1, frame_number);
+    rx_val = rx_images(1, 1, frame_number);
+
+    fprintf([ ...
+        '[프레임 #%d] ' ...
+        '송신 입력: 0x%08X | ' ...
+        'HW 출력 첫 값: 0x%08X\n'], ...
+        frame_number, ...
+        tx_val, ...
+        rx_val);
+end
+
+disp('※ HW 출력은 처리 결과이므로 송신 입력과 동일하지 않을 수 있습니다.');
+disp('==================================================');
+
+% =================================================
+% 8. SW Range-Doppler 처리
+% =================================================
+%
+% ADC
+% -> Range FFT
+% -> Doppler FFT
+% -> fftshift
+%
+% Window / MTI는 사용하지 않음
+%
+
+disp('SW Range-Doppler 처리를 시작합니다...');
+
+sw_data = ...
+    data_cube(:, :, selected_rx, 1:MAX_IMAGES);
+
+% GPU 사용 여부
+use_gpu = false;
+
+try
+    sw_data = gpuArray(sw_data);
+    use_gpu = true;
+    disp('SW 처리에 GPU를 사용합니다.');
+catch
+    disp('GPU를 사용할 수 없어 CPU를 사용합니다.');
+end
+
+% Range FFT
+range_fft = fft( ...
+    sw_data, ...
+    N_samples, ...
+    1);
+
+% 255 chirp라면 Doppler FFT 전에 256으로 zero padding
+if N_chirps_raw == 255
+    range_fft(:, N_chirps_fft, :, :) = 0;
+end
+
+fprintf('Doppler FFT 입력 크기:\n');
+disp(size(range_fft));
+
+% Doppler FFT
+doppler_fft = fft( ...
+    range_fft, ...
+    N_chirps_fft, ...
+    2);
+
+doppler_fft = fftshift( ...
+    doppler_fft, ...
+    2);
+
+fprintf('SW Range-Doppler 데이터 크기:\n');
+disp(size(doppler_fft));
+
+% dB 변환
+% 0 입력에 의한 -Inf 방지
+rd_map_db = ...
+    20 * log10(max(abs(doppler_fft), 1e-12));
+
+global_cmax = ...
+    gather(max(rd_map_db(:)));
+
+global_cmin = ...
+    gather(min(rd_map_db(:)));
+
+disp('SW Range-Doppler 처리 완료!');
+
+% =================================================
+% 9. 거리 및 속도 축
+% =================================================
+
+range_bin = 0:N_samples-1;
+
+r_axis = ...
+    range_bin * ...
+    Fs / N_samples * ...
+    c / (2 * Slope);
+
+doppler_bin = ...
+    -N_chirps_fft/2 : ...
+    N_chirps_fft/2 - 1;
+
+doppler_frequency = ...
+    doppler_bin / ...
+    (N_chirps_fft * Tc);
+
+v_axis = ...
+    doppler_frequency * lambda / 2;
+
+fprintf('Range 축 마지막 Bin: %.4f m\n', r_axis(end));
+fprintf('비모호 최대 거리: %.4f m\n', USER_MAX_RANGE);
+fprintf('속도 축: %.4f ~ %.4f m/s\n', ...
+    v_axis(1), v_axis(end));
+
+% =================================================
+% 10. 2D CA-CFAR 설정
+% =================================================
+%
+% HW 설정에 맞춘 13 x 7 kernel
+%   Width  = Doppler 방향 = 13
+%   Height = Range 방향   = 7
+%
+% Guard + CUT = 5 x 3
+% Training cells = 13*7 - 5*3 = 76
+%
+
+CFAR_WIDTH  = 13;
+CFAR_HEIGHT = 7;
+
+CFAR_GUARD_WIDTH  = 5;
+CFAR_GUARD_HEIGHT = 3;
+
+CFAR_ALPHA = 15;
+
+cfar_mask = ones( ...
+    CFAR_HEIGHT, ...
+    CFAR_WIDTH, ...
+    'single');
+
+center_row = (CFAR_HEIGHT + 1) / 2;
+center_col = (CFAR_WIDTH  + 1) / 2;
+
+guard_row_half = ...
+    floor(CFAR_GUARD_HEIGHT / 2);
+
+guard_col_half = ...
+    floor(CFAR_GUARD_WIDTH / 2);
+
+guard_rows = ...
+    (center_row - guard_row_half) : ...
+    (center_row + guard_row_half);
+
+guard_cols = ...
+    (center_col - guard_col_half) : ...
+    (center_col + guard_col_half);
+
+% CUT + Guard 제외
+cfar_mask(guard_rows, guard_cols) = 0;
+
+CFAR_TRAINING_CELLS = ...
+    sum(cfar_mask(:));
+
+cfar_kernel = double(cfar_mask);
+
+fprintf('\n========== CA-CFAR 설정 ==========\n');
+fprintf('Kernel              : %d x %d\n', ...
+    CFAR_WIDTH, CFAR_HEIGHT);
+fprintf('Guard + CUT         : %d x %d\n', ...
+    CFAR_GUARD_WIDTH, CFAR_GUARD_HEIGHT);
+fprintf('Training Cell 수    : %d\n', ...
+    CFAR_TRAINING_CELLS);
+fprintf('Alpha               : %.3f\n', ...
+    CFAR_ALPHA);
+
+% 이론적 CA-CFAR Pfa
+PFA_THEORY = ...
+    (1 + CFAR_ALPHA / double(CFAR_TRAINING_CELLS)) ...
+    ^ (-double(CFAR_TRAINING_CELLS));
+
+fprintf('이론 Pfa            : %.8e\n', PFA_THEORY);
+fprintf('이론 Pfa Percent    : %.8f %%\n', PFA_THEORY * 100);
+fprintf('==================================\n');
+
+% =================================================
+% 11. Pfa 측정용 유효 CUT 영역
+% =================================================
+%
+% 가장자리에서는 13 x 7 kernel이 완전히 들어가지 않으므로
+% Pfa 계산에서는 가장자리 CUT를 제외한다.
+%
+
+CFAR_HALF_R = ...
+    floor(CFAR_HEIGHT / 2);   % 3
+
+CFAR_HALF_D = ...
+    floor(CFAR_WIDTH / 2);    % 6
+
+VALID_R = ...
+    (1 + CFAR_HALF_R) : ...
+    (N_samples - CFAR_HALF_R);
+
+VALID_D = ...
+    (1 + CFAR_HALF_D) : ...
+    (N_chirps_fft - CFAR_HALF_D);
+
+VALID_CUTS_PER_FRAME = ...
+    numel(VALID_R) * numel(VALID_D);
+
+TOTAL_EXPECTED_CUTS = ...
+    VALID_CUTS_PER_FRAME * MAX_IMAGES;
+
+EXPECTED_FALSE_ALARMS = ...
+    PFA_THEORY * TOTAL_EXPECTED_CUTS;
+
+fprintf('\n========== Pfa 측정 영역 ==========\n');
+fprintf('유효 Range CUT       : %d\n', numel(VALID_R));
+fprintf('유효 Doppler CUT     : %d\n', numel(VALID_D));
+fprintf('Frame당 유효 CUT     : %d\n', VALID_CUTS_PER_FRAME);
+fprintf('전체 예상 CUT        : %d\n', TOTAL_EXPECTED_CUTS);
+fprintf('이론 예상 False Alarm: %.2f\n', EXPECTED_FALSE_ALARMS);
+fprintf('===================================\n');
+
+% 누적 카운터
+SW_DETECT_TOTAL = 0;
+HW_DETECT_TOTAL = 0;
+TOTAL_VALID_CUTS = 0;
+
+% =================================================
+% 12. 초기 프레임 SW CA-CFAR 계산
+% =================================================
+
+initial_sw_map_db = ...
+    rd_map_db(:, :, 1, 1);
+
+initial_sw_power = ...
+    abs(doppler_fft(:, :, 1, 1)).^2;
+
+if use_gpu
+    initial_sw_map_db = gather(initial_sw_map_db);
+    initial_sw_power  = gather(initial_sw_power);
+end
+
+initial_sw_power = ...
+    double(initial_sw_power);
+
+% imfilter로 CFAR mask를 이미지 전체에 sliding
+initial_training_sum = imfilter( ...
+    initial_sw_power, ...
+    cfar_kernel, ...
+    0, ...
+    'same', ...
+    'corr');
+
+% 가장자리에서 실제 사용된 training cell 수
+% Pfa 계산에서는 edge를 제외하지만 화면 표시를 위해 계산
+initial_training_count = imfilter( ...
+    ones(size(initial_sw_power)), ...
+    cfar_kernel, ...
+    0, ...
+    'same', ...
+    'corr');
+
+initial_noise_power = ...
+    initial_training_sum ./ ...
+    max(initial_training_count, 1);
+
+initial_threshold = ...
+    CFAR_ALPHA * initial_noise_power;
+
+initial_sw_cfar_flag = ...
+    initial_sw_power > initial_threshold;
+
+% Pfa 계산에는 CFAR flag를 사용하지만,
+% 화면에는 CFAR로 지우지 않은 전체 SW dB map을 표시
+initial_sw_display_db = ...
+    initial_sw_map_db;
+
+% =================================================
+% 13. 초기 HW 프레임 / 표시 범위 계산
+% =================================================
+%
+% 중요:
+% 아래 Pfa 카운트는 FPGA CFAR 출력이
+%   미검출 = 0
+%   검출   = non-zero
+% 인 구조를 가정한다.
+%
+% 또한 rx_images 값 자체는 magnitude^2(power)라고 가정한다.
+%
+
+HW_RANGE_DELAY = 3;
+
+initial_hw_frame = ...
+    rx_images(:, :, 1);
+
+initial_hw_power = ...
+    double(initial_hw_frame);
+
+initial_hw_mag = ...
+    sqrt(initial_hw_power);
+
+% 수신된 HW 데이터 전체의 dB 최소/최대
+% HW 출력이 magnitude^2(power)라고 가정
+hw_all_db_for_limits = ...
+    10 * log10(max(double(rx_images), 1));
+
+HW_GLOBAL_CMIN = ...
+    min(hw_all_db_for_limits(:));
+
+HW_GLOBAL_CMAX = ...
+    max(hw_all_db_for_limits(:));
+
+clear hw_all_db_for_limits;
+
+fprintf('\nSW Global Min = %.2f dB\n', global_cmin);
+fprintf('SW Global Max = %.2f dB\n', global_cmax);
+fprintf('HW Global Min = %.2f dB\n', HW_GLOBAL_CMIN);
+fprintf('HW Global Max = %.2f dB\n', HW_GLOBAL_CMAX);
+
+% 화면 방향 보정
+initial_hw_mag = ...
+    fftshift(initial_hw_mag, 2);
+
+initial_hw_mag = ...
+    flipud(fliplr(initial_hw_mag));
+
+initial_hw_mag = ...
+    circshift( ...
+        initial_hw_mag, ...
+        HW_RANGE_DELAY, ...
+        1);
+
+initial_hw_map_db = ...
+    20 * log10(max(initial_hw_mag, 1));
+
+% =================================================
+% 14. Figure 생성
+% =================================================
+
+figure( ...
+    'Name', ...
+    'SW CA-CFAR vs HW CA-CFAR Pfa Test', ...
+    'Color', ...
+    'w', ...
+    'Position', ...
+    [100, 100, 1250, 620]);
+
+% SW
+ax_sw_cfar = subplot(1, 2, 1);
+
+h_sw_cfar = imagesc( ...
+    ax_sw_cfar, ...
+    v_axis, ...
+    r_axis, ...
+    initial_sw_display_db);
+
+set(ax_sw_cfar, 'YDir', 'normal');
+colormap(ax_sw_cfar, 'jet');
+colorbar(ax_sw_cfar);
+
+% SW 전체 dB 범위를 그대로 표시
+caxis( ...
+    ax_sw_cfar, ...
+    [global_cmin, global_cmax]);
+
+axis(ax_sw_cfar, 'tight');
+
+xlabel( ...
+    ax_sw_cfar, ...
+    'Velocity (m/s)', ...
+    'FontWeight', ...
+    'bold');
+
+ylabel( ...
+    ax_sw_cfar, ...
+    'Range (m)', ...
+    'FontWeight', ...
+    'bold');
+
+h_sw_cfar_title = title( ...
+    ax_sw_cfar, ...
+    sprintf( ...
+        '[SW] Full dB Map + CA-CFAR Pfa | Frame 1/%d', ...
+        MAX_IMAGES), ...
+    'FontWeight', ...
+    'bold');
+
+% HW
+ax_hw_mag = subplot(1, 2, 2);
+
+h_hw_mag = imagesc( ...
+    ax_hw_mag, ...
+    v_axis, ...
+    r_axis, ...
+    initial_hw_map_db);
+
+set(ax_hw_mag, 'YDir', 'normal');
+colormap(ax_hw_mag, 'jet');
+colorbar(ax_hw_mag);
+
+% HW에서 수신된 전체 dB 범위를 그대로 표시
+caxis( ...
+    ax_hw_mag, ...
+    [HW_GLOBAL_CMIN, HW_GLOBAL_CMAX]);
+
+axis(ax_hw_mag, 'tight');
+
+xlabel( ...
+    ax_hw_mag, ...
+    'Velocity (m/s)', ...
+    'FontWeight', ...
+    'bold');
+
+ylabel( ...
+    ax_hw_mag, ...
+    'Range (m)', ...
+    'FontWeight', ...
+    'bold');
+
+h_hw_mag_title = title( ...
+    ax_hw_mag, ...
+    sprintf( ...
+        '[HW] Full received dB Map + CA-CFAR Pfa | Frame 1/%d', ...
+        MAX_IMAGES), ...
+    'FontWeight', ...
+    'bold');
+
+% =================================================
+% 15. 200 Frame 재생 + SW/HW Detection 누적 Pfa
+% =================================================
+
+fprintf('\n========== Pfa 측정 시작 ==========\n');
+
+for img_idx = 1:MAX_IMAGES
+
+    % ---------------------------------------------
+    % SW Range-Doppler / CA-CFAR
+    % ---------------------------------------------
+    sw_map_db = ...
+        rd_map_db(:, :, 1, img_idx);
+
+    sw_power = ...
+        abs(doppler_fft(:, :, 1, img_idx)).^2;
+
+    if use_gpu
+        sw_map_db = gather(sw_map_db);
+        sw_power  = gather(sw_power);
+    end
+
+    sw_power = double(sw_power);
+
+    % imfilter로 13 x 7 CFAR kernel sliding
+    training_sum = imfilter( ...
+        sw_power, ...
+        cfar_kernel, ...
+        0, ...
+        'same', ...
+        'corr');
+
+    training_count = imfilter( ...
+        ones(size(sw_power)), ...
+        cfar_kernel, ...
+        0, ...
+        'same', ...
+        'corr');
+
+    noise_power = ...
+        training_sum ./ ...
+        max(training_count, 1);
+
+    cfar_threshold = ...
+        CFAR_ALPHA * noise_power;
+
+    sw_cfar_flag = ...
+        sw_power > cfar_threshold;
+
+    % Pfa 판정은 sw_cfar_flag로 수행하지만
+    % 화면에는 CFAR로 억제하지 않은 전체 dB 값을 표시
+    sw_display_db = ...
+        sw_map_db;
+
+    % SW Pfa 누적:
+    % 완전한 13 x 7 kernel이 존재하는 내부 CUT만 사용
+    sw_detect_valid = ...
+        sw_cfar_flag(VALID_R, VALID_D);
+
+    SW_DETECT_FRAME = ...
+        nnz(sw_detect_valid);
+
+    SW_DETECT_TOTAL = ...
+        SW_DETECT_TOTAL + SW_DETECT_FRAME;
+
+    % ---------------------------------------------
+    % HW CFAR detection 누적
+    % ---------------------------------------------
+    hw_frame = ...
+        rx_images(:, :, img_idx);
+
+    % FPGA 출력 규칙 가정:
+    % 미검출 = 0, 검출 = non-zero
+    %
+    % 주의:
+    % FPGA가 CFAR 이후 값만 보내는 구조라면 미검출 셀의 원래
+    % pre-CFAR dB 값은 PC에서 복원할 수 없다. 아래 HW 그림은
+    % '수신된 값 전체 범위'를 보여주는 것이다.
+    hw_detect_flag = ...
+        (hw_frame ~= 0);
+
+    hw_detect_valid = ...
+        hw_detect_flag(VALID_R, VALID_D);
+
+    HW_DETECT_FRAME = ...
+        nnz(hw_detect_valid);
+
+    HW_DETECT_TOTAL = ...
+        HW_DETECT_TOTAL + HW_DETECT_FRAME;
+
+    % ---------------------------------------------
+    % 누적 CUT / Pfa 계산
+    % ---------------------------------------------
+    TOTAL_VALID_CUTS = ...
+        TOTAL_VALID_CUTS + VALID_CUTS_PER_FRAME;
+
+    SW_PFA = ...
+        double(SW_DETECT_TOTAL) / ...
+        double(TOTAL_VALID_CUTS);
+
+    HW_PFA = ...
+        double(HW_DETECT_TOTAL) / ...
+        double(TOTAL_VALID_CUTS);
+
+    SW_PFA_PERCENT = ...
+        100 * SW_PFA;
+
+    HW_PFA_PERCENT = ...
+        100 * HW_PFA;
+
+    % ---------------------------------------------
+    % HW display map
+    % ---------------------------------------------
+    hw_power = ...
+        double(hw_frame);
+
+    hw_mag = ...
+        sqrt(hw_power);
+
+    hw_mag = ...
+        fftshift(hw_mag, 2);
+
+    hw_mag = ...
+        flipud(fliplr(hw_mag));
+
+    hw_mag = ...
+        circshift( ...
+            hw_mag, ...
+            HW_RANGE_DELAY, ...
+            1);
+
+    hw_map_db = ...
+        20 * log10(max(hw_mag, 1));
+
+    % ---------------------------------------------
+    % Figure 업데이트
+    % ---------------------------------------------
+    set( ...
+        h_sw_cfar, ...
+        'CData', ...
+        sw_display_db);
+
+    set( ...
+        h_sw_cfar_title, ...
+        'String', ...
+        sprintf([ ...
+            '[SW] Full dB Map | Frame %d/%d | ' ...
+            'Detect=%d | Pfa=%.6f%%'], ...
+            img_idx, ...
+            MAX_IMAGES, ...
+            SW_DETECT_TOTAL, ...
+            SW_PFA_PERCENT));
+
+    set( ...
+        h_hw_mag, ...
+        'CData', ...
+        hw_map_db);
+
+    set( ...
+        h_hw_mag_title, ...
+        'String', ...
+        sprintf([ ...
+            '[HW] Full received dB Map | Frame %d/%d | ' ...
+            'Detect=%d | Pfa=%.6f%%'], ...
+            img_idx, ...
+            MAX_IMAGES, ...
+            HW_DETECT_TOTAL, ...
+            HW_PFA_PERCENT));
+
+    % 10 Frame마다 Command Window 출력
+    if img_idx == 1 || ...
+            mod(img_idx, 10) == 0 || ...
+            img_idx == MAX_IMAGES
+
+        fprintf([ ...
+            '[Frame %3d/%3d] ' ...
+            'SW = %6d / %8d = %.8f %% | ' ...
+            'HW = %6d / %8d = %.8f %%\n'], ...
+            img_idx, ...
+            MAX_IMAGES, ...
+            SW_DETECT_TOTAL, ...
+            TOTAL_VALID_CUTS, ...
+            SW_PFA_PERCENT, ...
+            HW_DETECT_TOTAL, ...
+            TOTAL_VALID_CUTS, ...
+            HW_PFA_PERCENT);
+    end
+
+    drawnow;
+    pause(0.03);
+end
+
+% =================================================
+% 16. 최종 SW/HW Pfa 결과
+% =================================================
+
+SW_PFA = ...
+    double(SW_DETECT_TOTAL) / ...
+    double(TOTAL_VALID_CUTS);
+
+HW_PFA = ...
+    double(HW_DETECT_TOTAL) / ...
+    double(TOTAL_VALID_CUTS);
+
+fprintf('\n');
+fprintf('=====================================================\n');
+fprintf('             최종 CA-CFAR Pfa 측정 결과\n');
+fprintf('=====================================================\n');
+fprintf('CFAR Kernel          : %d x %d\n', ...
+    CFAR_WIDTH, CFAR_HEIGHT);
+fprintf('Guard + CUT          : %d x %d\n', ...
+    CFAR_GUARD_WIDTH, CFAR_GUARD_HEIGHT);
+fprintf('Training Cells       : %d\n', ...
+    CFAR_TRAINING_CELLS);
+fprintf('Alpha                : %.3f\n', ...
+    CFAR_ALPHA);
+fprintf('총 Frame 수          : %d\n', ...
+    MAX_IMAGES);
+fprintf('Frame당 유효 CUT     : %d\n', ...
+    VALID_CUTS_PER_FRAME);
+fprintf('전체 유효 CUT        : %d\n', ...
+    TOTAL_VALID_CUTS);
+fprintf('\n');
+
+fprintf('Theory Pfa           : %.8e\n', ...
+    PFA_THEORY);
+fprintf('Theory Percent       : %.8f %%\n', ...
+    PFA_THEORY * 100);
+fprintf('Expected False Alarm : %.2f\n', ...
+    PFA_THEORY * TOTAL_VALID_CUTS);
+
+fprintf('\n');
+
+fprintf('SW Detection 누적    : %d\n', ...
+    SW_DETECT_TOTAL);
+fprintf('SW Pfa               : %.8e\n', ...
+    SW_PFA);
+fprintf('SW Detection Percent : %.8f %%\n', ...
+    SW_PFA * 100);
+
+fprintf('\n');
+
+fprintf('HW Detection 누적    : %d\n', ...
+    HW_DETECT_TOTAL);
+fprintf('HW Pfa               : %.8e\n', ...
+    HW_PFA);
+fprintf('HW Detection Percent : %.8f %%\n', ...
+    HW_PFA * 100);
+
+fprintf('\n');
+
+fprintf('SW / Theory Ratio    : %.6f\n', ...
+    SW_PFA / PFA_THEORY);
+fprintf('HW / Theory Ratio    : %.6f\n', ...
+    HW_PFA / PFA_THEORY);
+
+fprintf('=====================================================\n');
+
+disp('--- WGN 기반 SW/HW CA-CFAR Pfa 시험 완료 ---');
+
+% TCP 객체 정리
+clear tcp_obj;
