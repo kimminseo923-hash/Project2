@@ -1,0 +1,352 @@
+#include <stdio.h>
+#include <stdint.h>
+#include "xparameters.h"
+#include "netif/xadapter.h"
+#include "platform.h"
+#include "platform_config.h"
+#include "lwipopts.h"
+#include "xil_cache.h"
+#include "sleep.h"
+#include "lwip/init.h"
+#include "lwip/inet.h"
+#include "lwip/priv/tcp_priv.h"
+#include <xil_printf.h>   // xil_printf 사용을 위해 추가
+#include "xiltimer.h"
+#include <stdio.h> // printf 사용을 위해 (소수점 출력 또는 64비트 정수 출력용)
+
+
+#define AXI_DMA_BASEADDR0         XPAR_AXI_DMA_0_BASEADDR
+#define AXI_DMA_BASEADDR1         XPAR_AXI_DMA_1_BASEADDR
+
+// HP0 접근 영역: 0x00000000 ~ 0x0FFFFFFF
+#define MEM_HP0_BASE             0x08000000U // Stage 1 수신 원본 (이더넷 -> Zynq)
+
+// HP1 접근 영역: 0x10000000 ~ 0x1FFFFFFF
+#define MEM_HP1_BASE             0x10000000U // Stage 1 결과 저장(Transpose) / Stage 2 원본
+
+#define MM2S_DMACR_OFFSET        0x00
+#define MM2S_DMASR_OFFSET        0x04
+#define MM2S_SA_OFFSET           0x18
+#define MM2S_LENGTH_OFFSET       0x28
+
+#define S2MM_DMACR_OFFSET        0x30
+#define S2MM_DMASR_OFFSET        0x34
+#define S2MM_DA_OFFSET           0x48
+#define S2MM_LENGTH_OFFSET       0x58
+
+volatile uint32_t* const pMM2S_DMACR0  = (uint32_t*)(AXI_DMA_BASEADDR0 + MM2S_DMACR_OFFSET);
+volatile uint32_t* const pMM2S_DMASR0  = (uint32_t*)(AXI_DMA_BASEADDR0 + MM2S_DMASR_OFFSET);
+volatile uint32_t* const pMM2S_SA0     = (uint32_t*)(AXI_DMA_BASEADDR0 + MM2S_SA_OFFSET);
+volatile uint32_t* const pMM2S_LENGTH0 = (uint32_t*)(AXI_DMA_BASEADDR0 + MM2S_LENGTH_OFFSET);
+
+volatile uint32_t* const pS2MM_DMACR0  = (uint32_t*)(AXI_DMA_BASEADDR0 + S2MM_DMACR_OFFSET);
+volatile uint32_t* const pS2MM_DMASR0  = (uint32_t*)(AXI_DMA_BASEADDR0 + S2MM_DMASR_OFFSET);
+volatile uint32_t* const pS2MM_DA0     = (uint32_t*)(AXI_DMA_BASEADDR0 + S2MM_DA_OFFSET);
+volatile uint32_t* const pS2MM_LENGTH0 = (uint32_t*)(AXI_DMA_BASEADDR0 + S2MM_LENGTH_OFFSET);
+
+volatile uint32_t* const pMM2S_DMACR1  = (uint32_t*)(AXI_DMA_BASEADDR1 + MM2S_DMACR_OFFSET);
+volatile uint32_t* const pMM2S_DMASR1  = (uint32_t*)(AXI_DMA_BASEADDR1 + MM2S_DMASR_OFFSET);
+volatile uint32_t* const pMM2S_SA1     = (uint32_t*)(AXI_DMA_BASEADDR1 + MM2S_SA_OFFSET);
+volatile uint32_t* const pMM2S_LENGTH1 = (uint32_t*)(AXI_DMA_BASEADDR1 + MM2S_LENGTH_OFFSET);
+
+volatile uint32_t* const pS2MM_DMACR1  = (uint32_t*)(AXI_DMA_BASEADDR1 + S2MM_DMACR_OFFSET);
+volatile uint32_t* const pS2MM_DMASR1  = (uint32_t*)(AXI_DMA_BASEADDR1 + S2MM_DMASR_OFFSET);
+volatile uint32_t* const pS2MM_DA1     = (uint32_t*)(AXI_DMA_BASEADDR1 + S2MM_DA_OFFSET);
+volatile uint32_t* const pS2MM_LENGTH1 = (uint32_t*)(AXI_DMA_BASEADDR1 + S2MM_LENGTH_OFFSET);
+
+#define DMACR_RS_BIT             (1 << 0)
+#define DMACR_RESET_BIT          (1 << 2)
+#define DMACR_IOC_IRQ_EN_BIT     (1 << 12)
+#define DMACR_ERR_IRQ_EN_BIT     (1 << 14)
+
+#define DMASR_IOC_IRQ_BIT        (1 << 12)
+
+#define IMAGE_BASE_ADDR          0x08000000U
+#define TX_BASE_ADDR             0x10000000U
+
+#define IMAGE_ROWS               128
+#define IMAGE_COLS               256
+#define MAX_IMAGES               200
+#define IMAGE_PIXELS             (IMAGE_ROWS * IMAGE_COLS)
+#define IMAGE_BYTES              (IMAGE_PIXELS * sizeof(uint32_t))
+#define TOTAL_DMA_BYTES          (IMAGE_BYTES * MAX_IMAGES)
+
+#define DMA_MM2S_CHUNK0           (128 * 4 * 256)
+#define DMA_S2MM_CHUNK0           (128 * 4 * 256)
+#define DMA_MM2S_CHUNK1           (256 * 4 * 256)
+#define DMA_S2MM_CHUNK1           (256 * 4 * 256)
+
+#define DMA1_PROCESS_BYTES       (IMAGE_BYTES * MAX_IMAGES) // DMA1 및 PC 송신 용
+
+uint32_t dma0_tx_offset = 0;
+uint32_t dma0_rx_offset = 0;
+
+uint32_t dma1_tx_offset = 0;
+uint32_t dma1_rx_offset = 0;
+
+volatile uint32_t RxDone0 = 0;
+volatile uint32_t TxDone0 = 0;
+
+volatile uint32_t RxDone1 = 0;
+volatile uint32_t TxDone1 = 0;
+
+uint8_t dma0_running = 0;
+uint8_t dma1_running = 0;
+
+extern volatile int TcpFastTmrFlag;
+extern volatile int TcpSlowTmrFlag;
+
+void platform_enable_interrupts(void);
+void start_application(void);
+extern void trigger_pc_tx(uint32_t total_tx_bytes);
+
+typedef enum {
+    WAIT_HEADER,
+    WAIT_PAYLOAD
+} rx_state_t;
+
+typedef struct {
+    uint8_t  buffer[4 + IMAGE_BYTES];
+    uint32_t idx;
+    uint32_t received;
+    rx_state_t state;
+    uint8_t  tx_active;
+    uint32_t tx_offset;
+    uint32_t tx_total_size;
+    volatile uint8_t dma_start_req;
+} session_t;
+
+extern volatile session_t *global_session;
+
+struct netif server_netif;
+
+static void assign_default_ip(ip_addr_t *ip, ip_addr_t *mask, ip_addr_t *gw)
+{
+    inet_aton("192.168.1.10", ip);
+    inet_aton("255.255.255.0", mask);
+    inet_aton("192.168.1.1", gw);
+}
+
+static void print_sample_images(const char *tag)
+{
+    const int sample_idx[3] = {1, 10, 99};
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        uint32_t offset = (uint32_t)sample_idx[i] * IMAGE_BYTES;
+        volatile uint32_t *p = (volatile uint32_t *)(TX_BASE_ADDR + offset);
+
+        Xil_DCacheInvalidateRange((UINTPTR)p, sizeof(uint32_t));
+
+        xil_printf("[%s] image #%d (addr=0x%08x) first pixel = 0x%08x\r\n",
+                   tag, sample_idx[i], (unsigned int)((UINTPTR)p), (unsigned int)(*p));
+    }
+}
+
+static void dma_reset_init(void)
+{
+    *pS2MM_DMACR0 = DMACR_RESET_BIT;
+    *pMM2S_DMACR0 = DMACR_RESET_BIT;
+    *pS2MM_DMACR1 = DMACR_RESET_BIT;
+    *pMM2S_DMACR1 = DMACR_RESET_BIT;
+
+    while ((*pS2MM_DMACR0) & DMACR_RESET_BIT);
+    while ((*pMM2S_DMACR0) & DMACR_RESET_BIT);
+    while ((*pS2MM_DMACR1) & DMACR_RESET_BIT);
+    while ((*pMM2S_DMACR1) & DMACR_RESET_BIT);
+
+    *pS2MM_DMACR0 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+    *pMM2S_DMACR0 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+    *pS2MM_DMACR1 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+    *pMM2S_DMACR1 = DMACR_RS_BIT | DMACR_IOC_IRQ_EN_BIT | DMACR_ERR_IRQ_EN_BIT;
+}
+
+
+int main(void)
+{
+    XTime tStart, tEnd;
+    struct netif *netif = &server_netif;
+    unsigned char mac_ethernet_address[] = { 0x00, 0x0a, 0x35, 0x00, 0x01, 0x02 };
+
+    init_platform();
+    lwip_init();
+
+    if (!xemac_add(netif, NULL, NULL, NULL, mac_ethernet_address, PLATFORM_EMAC_BASEADDR)) {
+        return -1;
+    }
+
+    netif_set_default(netif);
+    
+#ifndef SDT
+    platform_enable_interrupts();
+#endif
+
+    netif_set_up(netif);
+    assign_default_ip(&(netif->ip_addr), &(netif->netmask), &(netif->gw));
+
+    dma_reset_init();
+    start_application();
+
+    while (1) {
+        if (TcpFastTmrFlag) {
+            tcp_fasttmr();
+            TcpFastTmrFlag = 0;
+        }
+        if (TcpSlowTmrFlag) {
+            tcp_slowtmr();
+            TcpSlowTmrFlag = 0;
+        }
+        xemacif_input(netif);
+
+        // ==========================================
+        // 1. DMA0 구동 (Range 처리)
+        // ==========================================
+        if(global_session->dma_start_req && !dma0_running && !dma1_running)
+        {
+            XTime_GetTime(&tStart);
+            xil_printf("\r\n=== DMA0 START ===\r\n");
+            
+            global_session->dma_start_req = 0;
+            dma0_running = 1;
+            
+            *pMM2S_SA0 = IMAGE_BASE_ADDR; 
+            *pMM2S_LENGTH0 = DMA_MM2S_CHUNK0;
+
+            *pS2MM_DA0     = TX_BASE_ADDR;
+            *pS2MM_LENGTH0 = DMA_S2MM_CHUNK0;
+        }
+
+        if(dma0_running) {
+            if(!TxDone0 && (*pMM2S_DMASR0 & DMASR_IOC_IRQ_BIT)){
+                *pMM2S_DMASR0 = DMASR_IOC_IRQ_BIT;
+                dma0_tx_offset += DMA_MM2S_CHUNK0;
+              
+                if(dma0_tx_offset >= TOTAL_DMA_BYTES) {
+                    TxDone0 = 1;
+                } else {
+                    *pMM2S_SA0 = IMAGE_BASE_ADDR + dma0_tx_offset;
+                    *pMM2S_LENGTH0 = DMA_MM2S_CHUNK0;
+                }
+            }
+            if(!RxDone0 && (*pS2MM_DMASR0 & DMASR_IOC_IRQ_BIT)){
+                *pS2MM_DMASR0 = DMASR_IOC_IRQ_BIT;
+                dma0_rx_offset += DMA_S2MM_CHUNK0;
+    
+                if(dma0_rx_offset >= TOTAL_DMA_BYTES) {
+                    RxDone0 = 1;
+                } else {
+                    *pS2MM_DA0 = TX_BASE_ADDR + dma0_rx_offset;
+                    *pS2MM_LENGTH0 = DMA_S2MM_CHUNK0;
+                }
+            }
+            
+            if(TxDone0 && RxDone0){
+                xil_printf("DMA0 Done! CPU Transposing Memory...\r\n");
+                
+                // ==========================================
+                // [★중요★] CPU를 이용한 2D 행렬 Transpose (Col-major -> Row-major)
+                // ==========================================
+                uint32_t *src_buf = (uint32_t *)TX_BASE_ADDR;   // 원본(Column-major)
+                uint32_t *dst_buf = (uint32_t *)IMAGE_BASE_ADDR; // 변환 후(Row-major)
+                
+                for (int img = 0; img < MAX_IMAGES; img++) {
+                    uint32_t img_offset = img * IMAGE_PIXELS;
+                    
+                    for (int c = 0; c < IMAGE_COLS; c++) {       // c: 0 ~ 255
+                        for (int r = 0; r < IMAGE_ROWS; r++) {   // r: 0 ~ 127
+                            uint32_t src_idx = img_offset + (c * IMAGE_ROWS) + r;
+                            uint32_t dst_idx = img_offset + (r * IMAGE_COLS) + c;
+                            
+                            dst_buf[dst_idx] = src_buf[src_idx];
+                        }
+                    }
+                }
+                
+                // CPU가 메모리에 썼으므로 Cache Flush 필수
+                Xil_DCacheFlushRange((UINTPTR)IMAGE_BASE_ADDR, TOTAL_DMA_BYTES);
+                xil_printf("Transpose Complete! Starting DMA1...\r\n");
+                
+                dma0_running = 0;
+                dma1_running = 1;
+                dma0_tx_offset = 0;
+                dma0_rx_offset = 0;
+                TxDone0 = 0;
+                RxDone0 = 0;
+                
+                // DMA1은 방금 Transpose 해둔 IMAGE_BASE_ADDR에서 읽어와서 TX_BASE_ADDR에 저장
+                *pMM2S_SA1     = IMAGE_BASE_ADDR;
+                *pMM2S_LENGTH1 = DMA_MM2S_CHUNK1;
+                
+                *pS2MM_DA1     = TX_BASE_ADDR;
+                *pS2MM_LENGTH1 = DMA_S2MM_CHUNK1;
+            }
+        }
+
+        // ==========================================
+        // 2. DMA1 구동 (Doppler 처리)
+        // ==========================================
+        if(dma1_running) { 
+            if(!TxDone1 && (*pMM2S_DMASR1 & DMASR_IOC_IRQ_BIT)){
+                *pMM2S_DMASR1 = DMASR_IOC_IRQ_BIT;
+                dma1_tx_offset += DMA_MM2S_CHUNK1;
+                
+                if(dma1_tx_offset >= DMA1_PROCESS_BYTES) {
+                    TxDone1 = 1;
+                } else {
+                    *pMM2S_SA1 = IMAGE_BASE_ADDR + dma1_tx_offset;
+                    *pMM2S_LENGTH1 = DMA_MM2S_CHUNK1;
+                }
+            }
+            if(!RxDone1 && (*pS2MM_DMASR1 & DMASR_IOC_IRQ_BIT)){
+                *pS2MM_DMASR1 = DMASR_IOC_IRQ_BIT;
+                dma1_rx_offset += DMA_S2MM_CHUNK1;
+                
+                if(dma1_rx_offset >= DMA1_PROCESS_BYTES) {
+                    RxDone1 = 1;
+                } else {
+                    *pS2MM_DA1 = TX_BASE_ADDR + dma1_rx_offset;
+                    *pS2MM_LENGTH1 = DMA_S2MM_CHUNK1;
+                }
+            }
+            
+            if(TxDone1 && RxDone1){
+                XTime_GetTime(&tEnd); // <--- [측정 종료]
+
+                Xil_DCacheInvalidateRange(TX_BASE_ADDR, DMA1_PROCESS_BYTES);
+                
+                xil_printf("=== DMA1 DONE ===\r\n\r\n"); 
+
+                // ---------------------------------------------------------
+                // 안전한 타이머 계산 로직 (스택 꼬임 방지)
+                // ---------------------------------------------------------
+                // 1. 틱(Tick) 차이를 먼저 64비트로 계산
+                uint64_t tick_diff = tEnd - tStart;
+                
+                // 2. 마이크로초(us)로 변환 후 32비트로 안전하게 캐스팅
+                // (약 71분 연속 구동 전까지는 32비트 오버플로우가 나지 않습니다)
+                uint32_t elapsed_us = (uint32_t)((tick_diff * 1000000) / COUNTS_PER_SECOND);
+                
+                // 3. 밀리초(ms) 출력을 위해 정수부와 소수부를 분리
+                uint32_t ms_int = elapsed_us / 1000;
+                uint32_t ms_frac = elapsed_us % 1000;
+
+                // 4. xil_printf는 무조건 %lu(32비트 unsigned long)만 사용!
+                xil_printf("Total Processing Time: %u us (%u.%03u ms)\r\n", 
+                           elapsed_us, ms_int, ms_frac);
+                // ---------------------------------------------------------
+                dma0_running = 0;
+                dma1_running = 0;
+                dma1_tx_offset = 0;
+                dma1_rx_offset = 0;
+                TxDone1 = 0;
+                RxDone1 = 0;
+
+                // 최종 완성된 결과(TX_BASE_ADDR)를 PC로 전송
+                trigger_pc_tx(DMA1_PROCESS_BYTES);
+            }
+        }
+    }
+    
+    cleanup_platform();
+    return 0;
+}
