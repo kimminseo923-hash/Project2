@@ -23,3 +23,6 @@ vitis는 tcp_client 예제 이용하고 main문과 tcp_pref 말고는 수정사�
 
 4번 감지 ip를 2 stage 구조로 변경하였음 - 100Mhz 까지 동작 가능한 ip로 변경하였음
 append는 따로 이용 안하는데 sum에서 지워도 됨 
+
+vitis_cfar_solo_test는 cfar 단독으로 Pfa 어떻게 나오는지 확인하기 위함
+dma0를 cfar에 직결해주고 저걸 쓰면 됨 + matlab 측정코드는 동일한것 이용할것
