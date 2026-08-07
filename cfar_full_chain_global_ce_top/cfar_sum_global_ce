@@ -1,0 +1,154 @@
+module cfar_sum_global_ce (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    input  wire [32:0] line0,
+    input  wire [32:0] line1,
+    input  wire [32:0] line2,
+    input  wire [32:0] line3,
+    input  wire [32:0] line4,
+    input  wire [32:0] line5,
+    input  wire [32:0] line6,
+    input  wire [8:0]  sample_cnt_in,
+    input  wire [7:0]  line_cnt_in,
+    input  wire        module_tvalid,
+
+    output wire [8:0]  sample_cnt_out,
+    output wire [7:0]  line_cnt_out,
+    output wire [40:0] data_sum,
+    output wire [40:0] data_guard,
+    output wire [40:0] data_target,
+    
+    output wire        out_valid,
+
+    // 공통 global CE
+    input  wire        pipeline_ce
+);
+    // 2스테이지인 이유는 합산을 2스테이지에 나눠서 하기 위함이다.
+    
+    localparam [8:0] APPEND_COLS = 9'd12;
+
+    // 이전 구조 유지 그러나 동작 시작용 아님x
+    wire accept = pipeline_ce && module_tvalid;
+
+    reg [40:0] sum_stage1_a;
+    reg [40:0] sum_stage1_b;
+    reg [40:0] guard_stage1;
+    reg [40:0] target_stage1;
+    reg [8:0]  sample_stage1;
+    reg [7:0]  line_stage1;
+    reg        valid_stage1;
+
+    reg [40:0] sum_stage2;
+    reg [40:0] guard_stage2;
+    reg [40:0] target_stage2;
+    reg [8:0]  sample_stage2;
+    reg [7:0]  line_stage2;
+    reg        valid_stage2;
+
+    reg [40:0] sum_buf    [0:11];
+    reg [40:0] guard_buf  [0:11];
+    reg [40:0] target_buf [0:11];
+
+    reg [40:0] out_sum_data;
+    reg [40:0] out_guard_data;
+    reg [40:0] out_target_data;
+    
+    reg [8:0]  out_sample_cnt;
+    reg [7:0]  out_line_cnt;
+    reg        out_valid_r;
+
+    integer k;
+
+    wire append_region = (sample_stage2 >= 9'd244);
+    wire [3:0] append_idx = sample_stage2 - 9'd244;
+
+    assign sample_cnt_out    = out_sample_cnt;
+    assign line_cnt_out      = out_line_cnt;
+    assign data_sum          = out_sum_data;
+    assign data_guard        = out_guard_data;
+    assign data_target       = out_target_data;
+   
+    assign out_valid         = out_valid_r;
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sum_stage1_a  <= 41'd0;
+            sum_stage1_b  <= 41'd0;
+            guard_stage1  <= 41'd0;
+            target_stage1 <= 41'd0;
+            sample_stage1 <= 9'd0;
+            line_stage1   <= 8'd0;
+            valid_stage1  <= 1'b0;
+
+            sum_stage2    <= 41'd0;
+            guard_stage2  <= 41'd0;
+            target_stage2 <= 41'd0;
+            sample_stage2 <= 9'd0;
+            line_stage2   <= 8'd0;
+            valid_stage2  <= 1'b0;
+
+            out_sum_data           <= 41'd0;
+            out_guard_data         <= 41'd0;
+            out_target_data        <= 41'd0;
+            
+            out_sample_cnt         <= 9'd0;
+            out_line_cnt           <= 8'd0;
+            out_valid_r            <= 1'b0;
+
+            for (k = 0; k < 12; k = k + 1) begin
+                sum_buf[k]    <= 41'd0;
+                guard_buf[k]  <= 41'd0;
+                target_buf[k] <= 41'd0;
+            end
+        end else if (pipeline_ce) begin
+            // 세 valid 단계가 같은 global CE에서만 한 칸 이동한다.
+            valid_stage1 <= module_tvalid;
+            valid_stage2 <= valid_stage1;
+            out_valid_r  <= valid_stage2;
+
+            if (module_tvalid) begin
+                sum_stage1_a <= {8'd0, line0} +
+                                {8'd0, line1} +
+                                {8'd0, line2};
+                sum_stage1_b <= {8'd0, line3} +
+                                {8'd0, line4} +
+                                {8'd0, line5} +
+                                {8'd0, line6};
+                guard_stage1 <= {8'd0, line2} +
+                                {8'd0, line3} +
+                                {8'd0, line4};
+                target_stage1 <= {8'd0, line3};
+                sample_stage1 <= sample_cnt_in;
+                line_stage1   <= line_cnt_in;
+            end
+
+            if (valid_stage1) begin
+                sum_stage2    <= sum_stage1_a + sum_stage1_b;
+                guard_stage2  <= guard_stage1;
+                target_stage2 <= target_stage1;
+                sample_stage2 <= sample_stage1;
+                line_stage2   <= line_stage1;
+            end
+
+            if (valid_stage2) begin
+                out_sum_data    <= sum_stage2;
+                out_guard_data  <= guard_stage2;
+                out_target_data <= target_stage2;
+                out_sample_cnt  <= sample_stage2;
+                out_line_cnt    <= line_stage2;
+
+                
+
+                // 현재 line의 앞 12개 column을 wrap-around용으로 보존한다.
+                if (sample_stage2 < APPEND_COLS) begin
+                    sum_buf[sample_stage2[3:0]]    <= sum_stage2;
+                    guard_buf[sample_stage2[3:0]]  <= guard_stage2;
+                    target_buf[sample_stage2[3:0]] <= target_stage2;
+                end
+            end 
+        end
+        // [CHANGED-A] pipeline_ce=0이면 세 pipeline stage와 append RAM 모두 동결
+    end
+
+endmodule
