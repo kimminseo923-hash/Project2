@@ -1,0 +1,195 @@
+module cfar_kernel_global_ce (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    input  wire [32:0] data,
+    input  wire        data_valid,
+    input  wire [8:0]  sample_cnt_in,
+    input  wire [7:0]  line_cnt,
+
+    output reg  [32:0] line0,
+    output reg  [32:0] line1,
+    output reg  [32:0] line2,
+    output reg  [32:0] line3,
+    output reg  [32:0] line4,
+    output reg  [32:0] line5,
+    output reg  [32:0] line6,
+    output reg  [8:0]  sample_cnt_out,
+    output reg  [7:0]  line_cnt_out,
+    output reg         module_tvalid,
+
+    // [CHANGED-A] 공통 global CE
+    input  wire        pipeline_ce
+);
+
+    (* ram_style = "block" *) reg [32:0] line_buf_0 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_1 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_2 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_3 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_4 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_5 [0:255];
+    (* ram_style = "block" *) reg [32:0] line_buf_6 [0:255];
+
+    reg [3:0] wr_ptr;
+
+    reg [32:0] read_val_0;
+    reg [32:0] read_val_1;
+    reg [32:0] read_val_2;
+    reg [32:0] read_val_3;
+    reg [32:0] read_val_4;
+    reg [32:0] read_val_5;
+    reg [32:0] read_val_6;
+
+    reg [32:0] data_d1;
+    reg [8:0]  sample_d1;
+    reg [7:0]  line_d1;
+    reg [3:0]  wr_ptr_d1;
+    reg        valid_d1;
+
+    // 동작신호 + 앞ip의 유효 신호를 기다리는건 유지한다. 하지만 동작 시작용으로는 쓰지 않는다.
+    wire accept = pipeline_ce && data_valid;
+    wire end_of_line = accept && (sample_cnt_in == 9'd255);
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            line0          <= 33'd0;
+            line1          <= 33'd0;
+            line2          <= 33'd0;
+            line3          <= 33'd0;
+            line4          <= 33'd0;
+            line5          <= 33'd0;
+            line6          <= 33'd0;
+            sample_cnt_out <= 9'd0;
+            line_cnt_out   <= 8'd0;
+            module_tvalid  <= 1'b0;
+
+            read_val_0 <= 33'd0;
+            read_val_1 <= 33'd0;
+            read_val_2 <= 33'd0;
+            read_val_3 <= 33'd0;
+            read_val_4 <= 33'd0;
+            read_val_5 <= 33'd0;
+            read_val_6 <= 33'd0;
+
+            data_d1   <= 33'd0;
+            sample_d1 <= 9'd0;
+            line_d1   <= 8'd0;
+            wr_ptr_d1 <= 4'd0;
+            valid_d1  <= 1'b0;
+            wr_ptr    <= 4'd0;
+        end else if (pipeline_ce) begin
+            // [CHANGED-A] output valid과 payload가 동일 CE에서만 움직인다.
+            module_tvalid <= valid_d1 && (line_d1 > 8'd5);
+
+            if (valid_d1 && (line_d1 > 8'd5)) begin
+                line0          <= data_d1;
+                sample_cnt_out <= sample_d1;
+                line_cnt_out   <= line_d1;
+
+                case (wr_ptr_d1)
+                    4'd0: begin
+                        line1 <= read_val_6; 
+                        line2 <= read_val_5;
+                        line3 <= read_val_4; 
+                        line4 <= read_val_3;
+                        line5 <= read_val_2; 
+                        line6 <= read_val_1;
+                    end
+                    4'd1: begin
+                        line1 <= read_val_0; 
+                        line2 <= read_val_6;
+                        line3 <= read_val_5; 
+                        line4 <= read_val_4;
+                        line5 <= read_val_3; 
+                        line6 <= read_val_2;
+                    end
+                    4'd2: begin
+                        line1 <= read_val_1; 
+                        line2 <= read_val_0;
+                        line3 <= read_val_6; 
+                        line4 <= read_val_5;
+                        line5 <= read_val_4; 
+                        line6 <= read_val_3;
+                    end
+                    4'd3: begin
+                        line1 <= read_val_2; 
+                        line2 <= read_val_1;
+                        line3 <= read_val_0; 
+                        line4 <= read_val_6;
+                        line5 <= read_val_5; 
+                        line6 <= read_val_4;
+                    end
+                    4'd4: begin
+                        line1 <= read_val_3; 
+                        line2 <= read_val_2;
+                        line3 <= read_val_1; 
+                        line4 <= read_val_0;
+                        line5 <= read_val_6; 
+                        line6 <= read_val_5;
+                    end
+                    4'd5: begin
+                        line1 <= read_val_4; 
+                        line2 <= read_val_3;
+                        line3 <= read_val_2; 
+                        line4 <= read_val_1;
+                        line5 <= read_val_0; 
+                        line6 <= read_val_6;
+                    end
+                    4'd6: begin
+                        line1 <= read_val_5;
+                        line2 <= read_val_4;
+                        line3 <= read_val_3; 
+                        line4 <= read_val_2;
+                        line5 <= read_val_1; 
+                        line6 <= read_val_0;
+                    end
+                    default: begin
+                        line1 <= 33'd0; 
+                        line2 <= 33'd0; 
+                        line3 <= 33'd0;
+                        line4 <= 33'd0; 
+                        line5 <= 33'd0; 
+                        line6 <= 33'd0;
+                    end
+                endcase
+            end
+
+            // data_valid 이 켜지는 즉시 데이터를 받는걸로 변경 이 경우에는 앞 ip와 동일하게 켜지니 1clk 지연이 없을것 
+            valid_d1 <= data_valid;
+
+            if (data_valid) begin
+                data_d1   <= data;
+                sample_d1 <= sample_cnt_in;
+                line_d1   <= line_cnt;
+                wr_ptr_d1 <= wr_ptr;
+
+                case (wr_ptr)
+                    4'd0: line_buf_0[sample_cnt_in] <= data;
+                    4'd1: line_buf_1[sample_cnt_in] <= data;
+                    4'd2: line_buf_2[sample_cnt_in] <= data;
+                    4'd3: line_buf_3[sample_cnt_in] <= data;
+                    4'd4: line_buf_4[sample_cnt_in] <= data;
+                    4'd5: line_buf_5[sample_cnt_in] <= data;
+                    4'd6: line_buf_6[sample_cnt_in] <= data;
+                    default: ;
+                endcase
+
+                // 동일 edge에서 이전 RAM 내용이 read_val_*에 들어오는 read-first 형태
+                read_val_0 <= line_buf_0[sample_cnt_in];
+                read_val_1 <= line_buf_1[sample_cnt_in];
+                read_val_2 <= line_buf_2[sample_cnt_in];
+                read_val_3 <= line_buf_3[sample_cnt_in];
+                read_val_4 <= line_buf_4[sample_cnt_in];
+                read_val_5 <= line_buf_5[sample_cnt_in];
+                read_val_6 <= line_buf_6[sample_cnt_in];
+
+                if (end_of_line) begin
+                    if (wr_ptr == 4'd6)
+                        wr_ptr <= 4'd0;
+                    else
+                        wr_ptr <= wr_ptr + 4'd1;
+                end
+            end
+        end
+        // [CHANGED-A] pipeline_ce=0이면 BRAM write/read, pointer, valid 모두 동결
+    end
