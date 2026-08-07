@@ -11,7 +11,9 @@ fft ip - cfar - dam ip 순으로 적용하였다.
 
 vivado에서 비트스트림을 생성한걸 기반으로 플렛폼을 만든 경우 다음을 진행해야함 C:/Users/kimmi/vitis_work/(Recent Workspaces)/(플렛폼 이름)/ps7_cortexa9_0/standalone_ps7_cortexa9_0/bsp/libsrc/lwip220/src/lwip-2.2.0/contrib/ports/xilinx/netif/xemacpsif_physpeed.c
 
-를 로컬디스크c or 위치에따라 다른 곳에서 검색후 맨 아래에 // Vitis 2025.x lwip220 Linker Error Fix (Dummy Function) void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32_t phy_addr) { (void)xemacpsp; (void)phy_addr; } 를 추가해줄것
+를 로컬디스크c or 위치에따라 다른 곳에서 검색후 맨 아래에 
+// Vitis 2025.x lwip220 Linker Error Fix (Dummy Function) 
+void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32_t phy_addr) { (void)xemacpsp; (void)phy_addr; } 를 추가해줄것
 
 vitis는 tcp_client 예제 이용하고 main문과 tcp_pref 말고는 수정사항이 없었다 zynq에서 타이머 키는것 진행해야하고 예제에서 필요로하는 설정 조건 맞추는것은 따로 진행해야한다.
 
