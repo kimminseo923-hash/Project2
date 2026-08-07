@@ -1,0 +1,181 @@
+module cfar_full_chain_global_ce_top #(
+    parameter integer ALPHA_NUM      = 10,
+    parameter integer TRAIN_CELLS    = 76,
+    parameter integer DMA_AXIS_WIDTH = 32
+)(
+    input  wire                             clk,
+    input  wire                             rst_n,
+
+    // FFT IP -> Power
+    input  wire [31:0]                      s_axis_fft_tdata,
+    input  wire                             s_axis_fft_tvalid,
+    output wire                             s_axis_fft_tready,
+    input  wire                             s_axis_fft_tlast,
+
+    // Ping-pong -> AXI DMA S2MM
+    output wire [31:0]                      m_axis_dma_tdata,
+    output wire                             m_axis_dma_tvalid,
+    input  wire                             m_axis_dma_tready,
+    output wire                             m_axis_dma_tlast,
+    output wire [(DMA_AXIS_WIDTH/8)-1:0]    m_axis_dma_tkeep
+);
+
+    // ========================================================================
+    // Global CE
+    // ========================================================================
+    wire upstream_pipeline_ce;
+
+    assign m_axis_dma_tkeep = 4'b1111;
+    
+    // ========================================================================
+    // Stage 1: FFT -> Power
+    // ========================================================================
+    wire [32:0] power_data;
+    wire        power_data_valid;
+    wire [8:0]  power_sample_cnt;
+    wire [7:0]  power_line_out;
+    wire [7:0]  power_line_cnt_internal;
+
+    fft2d_to_cfar_power_global_ce u_power (
+        .clk                      (clk),
+        .rst_n                    (rst_n),
+        .s_axis_tdata             (s_axis_fft_tdata),
+        .s_axis_tvalid            (s_axis_fft_tvalid),
+        .s_axis_tready            (s_axis_fft_tready),
+        .s_axis_tlast             (s_axis_fft_tlast),
+        .data                     (power_data),
+        .data_valid               (power_data_valid),
+        .sample_cnt_out           (power_sample_cnt),
+        .line_cnt                 (power_line_cnt_internal),
+        .line_out                 (power_line_out),
+        // [CHANGED-A] 모든 앞단 stage가 동일한 CE 사용
+        .pipeline_ce              (upstream_pipeline_ce)
+    );
+
+    // ========================================================================
+    // Stage 2: Power -> Kernel
+    // ========================================================================
+    wire [32:0] kernel_line0;
+    wire [32:0] kernel_line1;
+    wire [32:0] kernel_line2;
+    wire [32:0] kernel_line3;
+    wire [32:0] kernel_line4;
+    wire [32:0] kernel_line5;
+    wire [32:0] kernel_line6;
+    wire [8:0]  kernel_sample_cnt;
+    wire [7:0]  kernel_line_cnt;
+    wire        kernel_tvalid;
+
+    cfar_kernel_global_ce u_kernel (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .data                      (power_data),
+        .data_valid                (power_data_valid),
+        .sample_cnt_in             (power_sample_cnt),
+        .line_cnt                  (power_line_out),
+        .line0                     (kernel_line0),
+        .line1                     (kernel_line1),
+        .line2                     (kernel_line2),
+        .line3                     (kernel_line3),
+        .line4                     (kernel_line4),
+        .line5                     (kernel_line5),
+        .line6                     (kernel_line6),
+        .sample_cnt_out            (kernel_sample_cnt),
+        .line_cnt_out              (kernel_line_cnt),
+        .module_tvalid             (kernel_tvalid),
+        .pipeline_ce               (upstream_pipeline_ce)
+    );
+
+    // ========================================================================
+    // Stage 3: Kernel -> Sum
+    // ========================================================================
+    wire [8:0]  sum_sample_cnt;
+    wire [7:0]  sum_line_cnt;
+    wire [40:0] sum_data_sum;
+    wire [40:0] sum_data_guard;
+    wire [40:0] sum_data_target;
+    
+    
+    wire        sum_out_valid;
+
+    cfar_sum_global_ce u_sum (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .line0                     (kernel_line0),
+        .line1                     (kernel_line1),
+        .line2                     (kernel_line2),
+        .line3                     (kernel_line3),
+        .line4                     (kernel_line4),
+        .line5                     (kernel_line5),
+        .line6                     (kernel_line6),
+        .sample_cnt_in             (kernel_sample_cnt),
+        .line_cnt_in               (kernel_line_cnt),
+        .module_tvalid             (kernel_tvalid),
+        .sample_cnt_out            (sum_sample_cnt),
+        .line_cnt_out              (sum_line_cnt),
+        .data_sum                  (sum_data_sum),
+        .data_guard                (sum_data_guard),
+        .data_target               (sum_data_target),
+        
+        
+        .out_valid                 (sum_out_valid),
+        .pipeline_ce               (upstream_pipeline_ce)
+    );
+
+    // ========================================================================
+    // Stage 4: Sum -> Determine
+    // ========================================================================
+    wire [31:0]det_data_bit;
+    wire       det_valid;
+    wire       det_ready;
+    wire [8:0] det_sample_cnt;
+    wire [7:0] det_line_cnt;
+
+    cfar_determine_global_ce #(
+        .ALPHA_NUM   (ALPHA_NUM),
+        .TRAIN_CELLS (TRAIN_CELLS)
+    ) u_determine (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .module_tvalid             (sum_out_valid),
+        .in_sample_cnt             (sum_sample_cnt),
+        .in_line_cnt               (sum_line_cnt),
+        .data_sum                  (sum_data_sum),
+        .data_guard                (sum_data_guard),
+        .data_target               (sum_data_target),
+        
+        
+        .data_data                 (det_data_bit),
+        .data_valid                (det_valid),
+        .data_ready                (det_ready),
+        .out_sample_cnt            (det_sample_cnt),
+        .out_line_cnt              (det_line_cnt),
+        // [CHANGED-A] Determine가 전역 진행/정지를 결정
+        .upstream_pipeline_ce      (upstream_pipeline_ce)
+    );
+
+    // ========================================================================
+    // Stage 5: Determine -> Ping-pong -> DMA
+    // ========================================================================
+    wire [DMA_AXIS_WIDTH-1:0] det_dma_word;
+
+    // 기존 출력 word format 유지: bit 0에 detection 결과 저장
+    assign det_dma_word = det_data_bit;
+
+    cfar_dma_pingpong_global_ce #(
+        .DEPTH      (256),
+        .ADDR_W     (8),
+        .AXIS_WIDTH (DMA_AXIS_WIDTH)
+    ) u_dma_pingpong (
+        .clk                         (clk),
+        .rst_n                       (rst_n),
+        .det_data_valid              (det_valid),
+        .det_data_ready              (det_ready),
+        .det_data_data               (det_dma_word),
+        .det_sample_cnt              (det_sample_cnt),
+        .m_axis_tdata                (m_axis_dma_tdata),
+        .m_axis_tvalid               (m_axis_dma_tvalid),
+        .m_axis_tready               (m_axis_dma_tready),
+        .m_axis_tlast                (m_axis_dma_tlast)
+    );
+endmodule
