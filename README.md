@@ -101,8 +101,6 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 
 위 수치는 개발 당시 기록한 결과입니다. 희소한 오경보를 200프레임에서 추정했으므로 표의 작은 차이만으로 두 구현의 우열을 판단하기 어렵습니다.
 
-**재현 전에 임계 계수를 확인하세요.** 공개된 [최상위 RTL](./cfar_full_chain_global_ce_top/cfar_full_chain_global_ce_top)의 기본값은 `ALPHA_NUM = 10`이고 [MATLAB](./matlab/project2_pfa_test)은 `CFAR_ALPHA = 15`입니다. 최상위 모듈은 이 값을 하위 판정부에 전달합니다. MATLAB을 기준으로 비교할 경우 Vivado의 실제 인스턴스에서도 15를 지정하고 합성 결과에 반영됐는지 확인하세요. 훈련 셀 76개와 독립 잡음을 가정하면 계수 15에서 이론값은 약 1.13 × 10⁻⁶입니다.
-
 ### CA-CFAR IP 구현 결과
 
 | 클럭 | Slice LUT | FF | BRAM | DSP | Setup 여유 | Hold 여유 |
