@@ -120,9 +120,6 @@ CFAR 단독 실행 시간은 28.317 ms 줄었고 전체 경로에서는 3.118 ms
 | [vitis_cfar_solo_test/](./vitis_cfar_solo_test/) | DMA0와 CFAR를 직접 연결하는 단독 시험용 Vitis 코드 |
 | [matlab/project2_pfa_test](./matlab/project2_pfa_test) | 잡음 생성, TCP 송수신, 소프트웨어 기준 연산, 오경보 집계 |
 
-### MATLAB·Vitis 검증 코드의 범위
-
-공개된 검증 코드에서 MATLAB은 보드와 TCP로 시험 데이터를 주고받습니다. 이때 사용한 Vitis 프로그램과 위 실시간 시연 펌웨어는 데이터 경로와 DMA 구성이 다릅니다. CFAR 단독 검증에서는 하드웨어와 MATLAB 기준 연산에 동일한 FFT 결과를 넣어 비교합니다.
 
 ### MATLAB·Vitis 검증 환경 준비
 
